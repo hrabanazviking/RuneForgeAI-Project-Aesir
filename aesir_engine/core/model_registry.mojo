@@ -112,6 +112,19 @@ def native_k_quantization_supported(name: String) -> Bool:
     )
 
 
+def gemma4_quantization_supported(name: String) -> Bool:
+    """Scoped to gemma4 only (F-3b-1): the shared native list plus
+    Q8_0. Q8_0 evidence for gemma4 is QC-3b: the converted
+    gemma-4-E2B Q8_0 file loads VALIDATED in GGUFSeer, constructs
+    in PackedGGUF, and the engine kernels already read Q8_0
+    (Q35-3r's Q8_0-resident path). The shared native lists are NOT
+    extended: no other architecture gains Q8_0 admission from this
+    evidence. (Ported predicate-wise at U1b; the source commit's
+    neighbouring qwen35 helper was not carried -- the unified tree
+    has no qwen35 profile.)"""
+    return native_quantization_supported(name) or name == "Q8_0"
+
+
 def qwen3_0_6b_quantization_verified(name: String) -> Bool:
     """Physical generation witnesses currently pinned for this profile."""
     return name == "Q4_K_M" or name == "Q5_K_M" or name == "Q6_K"
@@ -217,7 +230,7 @@ struct ModelArchitectureRegistry:
             result.normalization = "RMSNorm"
             result.density = "dense"
             result.tensor_naming = "gemma4/blk.*"
-            result.supported_quantizations = NATIVE_K_QUANTS + ", F16, BF16, F32"
+            result.supported_quantizations = NATIVE_K_QUANTS + ", Q8_0, F16, BF16, F32"
             result.native_profile = "gemma4"
             if layers == 35 and hidden == 1536:
                 result.model_variant = "E2B"
@@ -230,7 +243,7 @@ struct ModelArchitectureRegistry:
                 result.compatibility = "EXPERIMENTAL"
                 result.status = "NOT READY"
                 return result^
-            if not native_quantization_supported(result.quantization):
+            if not gemma4_quantization_supported(result.quantization):
                 result.reason = "The Gemma 4 adapter does not support this GGUF quantization."
                 result.status = "NOT READY"
                 return result^
