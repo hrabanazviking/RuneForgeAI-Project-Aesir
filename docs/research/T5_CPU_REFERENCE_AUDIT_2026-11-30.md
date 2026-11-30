@@ -3,7 +3,7 @@
 **Date:** 2026-11-30 · **Campaign:** Aesir⇄Gufo forward-work, slice T5
 (transfer roadmap P3) · **Gufo record (full):** fork repo
 `hrabanazviking/gufo-RuneForgeAI-Hacks-and-Experiments`, branch
-`yrsa/t5-cpu-reference-audit` @ `c2087dc5`, file
+`yrsa/t5-cpu-reference-audit` @ `7927ebe7` (fix `c2087dc5` + dead-helper cleanup `7927ebe7`), file
 `docs/internal/cpu-reference-audit.md` (classifications with file:line,
 harness, all timings, hashes). This note banks the summary back into
 Aesir, per the two-way flow ruling.
