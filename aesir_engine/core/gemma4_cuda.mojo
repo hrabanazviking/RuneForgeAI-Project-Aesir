@@ -11,6 +11,7 @@ from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
+from core.prompt_prefix import reusable_prompt_prefix
 from core.gemma4_kernels import (
     Bytes, Floats, embedding_kernel, matvec_kernel, norm_kernel,
     element_kernel, rope_kernel, cache_kernel, scores_kernel,
@@ -54,6 +55,9 @@ struct Gemma4CUDASession(ControlledTextSession):
     var pending_token: Int
     var finish_reason: String
     var committed_tokens: List[Int]
+    var cached_tokens: List[Int]
+    var prefix_cache: Bool
+    var reused_prompt_tokens: Int
     var decoder: RuneStreamDecoder
     var sampler: NativeCUDASampler
     var prefill_batch: Int
@@ -66,7 +70,7 @@ struct Gemma4CUDASession(ControlledTextSession):
     def __init__(out self, path: String, context_length: Int = 0,
                  device_index: Int = 0, reserve_bytes: Int = 268435456,
                  sampling: NativeSamplingConfig = NativeSamplingConfig(),
-                 prefill_batch: Int = 0) raises:
+                 prefix_cache: Bool = True, prefill_batch: Int = 0) raises:
         sampling.validate()
         if prefill_batch != 0 and prefill_batch != 1 and prefill_batch != 4 and prefill_batch != 8 and prefill_batch != 16:
             raise Error("Gemma 4 prefill batch must be auto, one, four, eight or sixteen")
@@ -97,6 +101,9 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.pending_token = -1
         self.finish_reason = ""
         self.committed_tokens = List[Int]()
+        self.cached_tokens = List[Int]()
+        self.prefix_cache = prefix_cache
+        self.reused_prompt_tokens = 0
         self.decoder = RuneStreamDecoder()
         self.kv_offsets = List[Int]()
         var cache_elements = 0
@@ -386,6 +393,10 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.finish_reason = ""
         self.decoder = RuneStreamDecoder()
         self.control.start()
+        var reuse = 0
+        self.reused_prompt_tokens = 0
+        if self.position == 0 and self.prefix_cache:
+            reuse = reusable_prompt_prefix(self.cached_tokens, tokens)
         var i = 0
         while i < len(tokens):
             var reason: String
@@ -400,6 +411,22 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.finish_reason = reason
                 self.pending_token = -1
                 raise Error("CUDA prefill " + reason + "; explicit reset required")
+            if i < reuse:
+                # Exact token/position equality preserves KV (see Llama 3):
+                # KV at a position is a pure function of the weights and
+                # the token ids before it, all identical by the exact-match
+                # gate. Rebuild only the sampler record and the committed
+                # history; poison until the sync succeeds so a failed reuse
+                # can never be consumed.
+                self.healthy = False
+                self.sampler.record(tokens[i])
+                self.context.synchronize()
+                self.position += 1
+                self.committed_tokens.append(tokens[i])
+                self.reused_prompt_tokens += 1
+                self.healthy = True
+                i += 1
+                continue
             if self.prefill_batch > 1 and len(tokens) - 1 - i >= self.prefill_batch:
                 self.prefill_tile(tokens, i)
                 i += self.prefill_batch
@@ -412,11 +439,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         if not self.healthy or self.generating:
             raise Error("Cannot reset a busy or failed CUDA session")
         self.healthy = False
+        if self.prefix_cache:
+            self.cached_tokens = self.committed_tokens.copy()
         self.sampler.clear()
         self.context.synchronize()
         self.position = 0
         self.generated_tokens = 0
         self.prompt_tokens = 0
+        self.reused_prompt_tokens = 0
         self.pending_token = -1
         self.finish_reason = "reset"
         self.committed_tokens.clear()
