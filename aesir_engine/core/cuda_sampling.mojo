@@ -133,6 +133,61 @@ def sampling_merge(values: Floats, ids: Integers, bad_flags: Integers,
             return
 
 
+def argmax_partitions(logits: Floats, values: Floats, ids: Integers,
+                      bad_flags: Integers, offset: Int64, vocab: Int64):
+    # S6: parallel greedy argmax. 128 warps scan disjoint strided slices of
+    # the vocabulary (64 iterations/lane at 262,144) instead of one warp
+    # scanning all of it (8,192 iterations/lane). Semantics match
+    # argmax_kernel exactly: lowest ID among equal finite maxima, and any
+    # nonfinite logit rejects (merge emits -1 when any bad flag is set).
+    var lane = Int(global_idx.x) % 32
+    var group = Int(global_idx.x) // 32
+    var best = -bitcast[DType.float32](UInt32(0x7f800000))
+    var best_id = Int32(2147483647)
+    var bad = Int32(0)
+    for token in range(group * 32 + lane, Int(vocab), 128 * 32):
+        var value = logits.unsafe_load(Int(offset) + token)
+        if not isfinite(value):
+            bad = 1
+            continue
+        if value > best:
+            best = value
+            best_id = Int32(token)
+    var winner = warp.max(best)
+    var selected = warp.min(best_id if best == winner else Int32(2147483647))
+    bad = warp.max(bad)
+    if lane == 0:
+        values.unsafe_store(group, winner)
+        ids.unsafe_store(group, selected)
+        bad_flags.unsafe_store(group, bad)
+
+
+def argmax_merge(values: Floats, ids: Integers, bad_flags: Integers,
+                 output: Integers):
+    var lane = Int(global_idx.x)
+    var bad = Int32(0)
+    for group in range(lane, 128, 32):
+        bad = max(bad, bad_flags.unsafe_load(group))
+    if warp.max(bad) != 0:
+        if lane == 0:
+            output.unsafe_store(0, Int32(-1))
+        return
+    var best = -bitcast[DType.float32](UInt32(0x7f800000))
+    var best_id = Int32(2147483647)
+    for group in range(lane, 128, 32):
+        var value = values.unsafe_load(group)
+        var token = ids.unsafe_load(group)
+        if token == 2147483647:
+            continue
+        if value > best or (value == best and token < best_id):
+            best = value
+            best_id = token
+    var winner = warp.max(best)
+    var selected = warp.min(best_id if best == winner else Int32(2147483647))
+    if lane == 0:
+        output.unsafe_store(0, selected)
+
+
 struct NativeCUDASampler:
     var context: DeviceContext
     var counts: DeviceBuffer[DType.int32]
@@ -187,7 +242,16 @@ struct NativeCUDASampler:
     def select(mut self, logits: Floats, offset: Int, output: Integers,
                ordinary_limit: Int, eos1: Int, eos2: Int) raises:
         if self.config.plain_greedy():
-            self.context.enqueue_function[argmax_kernel](logits, output, Int64(offset), Int64(self.vocab_size), grid_dim=1, block_dim=32)
+            self.context.enqueue_function[argmax_partitions](logits,
+                self.values.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                self.ids.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                self.flags.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                Int64(offset), Int64(self.vocab_size), grid_dim=32, block_dim=128)
+            self.context.enqueue_function[argmax_merge](
+                self.values.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                self.ids.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                self.flags.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), output,
+                grid_dim=1, block_dim=32)
             return
         var k = 1 if self.config.temperature == 0 else self.config.top_k
         self.context.enqueue_function[sampling_partitions](logits,
