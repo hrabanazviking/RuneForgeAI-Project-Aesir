@@ -140,7 +140,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
         self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * 32 * 512)
         self.q8_bytes = self.context.enqueue_create_buffer[DType.uint8](65536)
-        self.q8_scales = self.context.enqueue_create_buffer[DType.float32](2048)
+        self.q8_scales = self.context.enqueue_create_buffer[DType.float32](8192)
         self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
         self.host_output = self.context.enqueue_create_host_buffer[DType.int32](1)
@@ -206,10 +206,13 @@ struct Gemma4CUDASession(ControlledTextSession):
                     print("[dp4a] FP fallback (not admitted): " + name + " kind=" + String(t.kind) + " columns=" + String(t.columns))
             self.matvec(name, src, dst)
             return
-        if self.q8_src != src or self.q8_columns != t.columns:
-            self.context.enqueue_function[quantize_q8_kernel](self.a(), Bytes(unsafe_from_address=Int(self.q8_bytes.unsafe_ptr())), Floats(unsafe_from_address=Int(self.q8_scales.unsafe_ptr())), Int64(src), Int64(t.columns), grid_dim=(t.columns // 32 + 127) // 128, block_dim=128)
-            self.q8_src = src
-            self.q8_columns = t.columns
+        # Quantise on every call: the arena regions are rewritten between
+        # matvecs (per layer and per token), so a (src, columns) cache key
+        # would silently reuse stale activations -- caught by the DP4A
+        # probe (first build diverged at decided positions from token 2).
+        self.context.enqueue_function[quantize_q8_kernel](self.a(), Bytes(unsafe_from_address=Int(self.q8_bytes.unsafe_ptr())), Floats(unsafe_from_address=Int(self.q8_scales.unsafe_ptr())), Int64(src), Int64(t.columns), grid_dim=(t.columns // 32 + 127) // 128, block_dim=128)
+        self.q8_src = src
+        self.q8_columns = t.columns
         var grid = (t.rows * 32 + 127) // 128
         var qb = Bytes(unsafe_from_address=Int(self.q8_bytes.unsafe_ptr()))
         var qs = Floats(unsafe_from_address=Int(self.q8_scales.unsafe_ptr()))

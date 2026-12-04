@@ -15,7 +15,7 @@ from std.sys import argv
 from max.gpu.host import HostBuffer
 from std.math import exp, log
 from core.gemma4_cuda import Gemma4CUDASession
-from core.dp4a_config import Dp4aConfig
+from core.dp4a_config import Dp4aConfig, dp4a_config_from_spec
 from core.sampling_config import NativeSamplingConfig
 
 comptime VOCAB = 262144
@@ -39,12 +39,13 @@ def top2(staging: HostBuffer[DType.float32], base: Int, mut top1: Int, mut top1v
 
 def main() raises:
     var args = argv()
-    if len(args) != 5:
-        raise Error("usage: probe MODEL probe|long PROMPTFILE SYSTEMFILE")
+    if len(args) != 5 and len(args) != 6:
+        raise Error("usage: probe MODEL probe|long PROMPTFILE SYSTEMFILE [SPEC]")
+    var spec = String("on") if len(args) != 6 else args[5]
     var mode = args[2]
     var prompt = read_file(args[3])
     var system = read_file(args[4])
-    var session = Gemma4CUDASession(args[1], 8192, prefill_batch=8)
+    var session = Gemma4CUDASession(args[1], 8192, prefill_batch=8, prefix_cache=False, dp4a=Dp4aConfig(enabled=True))
     session.configure_sampling(NativeSamplingConfig())
     session.configure_control(1200000)
     var staging = session.context.enqueue_create_host_buffer[DType.float32](session.logits_offset + VOCAB)
@@ -54,8 +55,10 @@ def main() raises:
         var fp_tokens = List[Int]()
         var fp_gaps = List[Float32]()
         for path in range(2):
+            if path == 0:
+                session.dp4a = Dp4aConfig(enabled=False)
             if path == 1:
-                session.dp4a = Dp4aConfig(enabled=True)
+                session.dp4a = dp4a_config_from_spec(spec)
             session.begin_turn(prompt, system, 80)
             var positions = 65
             var agree = 0
@@ -120,6 +123,8 @@ def main() raises:
                         rank_le5 += 1
                     kl_sum += kl
                     kls.append(kl)
+                if pos < 8:
+                    print("TOK path", path, "pos", pos, "token", top1)
                 if pos + 1 < positions:
                     session.pending_token = session.forward(session.pending_token, True)
             session.generating = False
@@ -138,8 +143,10 @@ def main() raises:
         var fp_tokens = List[Int]()
         var fp_gaps = List[Float32]()
         for path in range(2):
+            if path == 0:
+                session.dp4a = Dp4aConfig(enabled=False)
             if path == 1:
-                session.dp4a = Dp4aConfig(enabled=True)
+                session.dp4a = dp4a_config_from_spec(spec)
             session.begin_turn(prompt, system, steps + 16)
             var tokens = List[Int]()
             var gaps = List[Float32]()

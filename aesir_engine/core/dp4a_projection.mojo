@@ -32,7 +32,11 @@ def dp4a_s32(a: Int32, b: Int32, c: Int32) -> Int32:
 def quantize_q8_kernel(
     a: Q8Floats, q: Bytes, s: Q8Floats, src_arg: Int64, columns_arg: Int64
 ):
-    """One thread per 32-element block: scale = max|x| / 127."""
+    """One thread per 32-element block: scale = max|x| / 127.
+
+    Per-8 granularity was tried as the gate-failure fix and changed no
+    end-to-end number (error is accumulation-dominated, not outlier-
+    dominated), so the design's per-32 form stands."""
     var blk = Int(global_idx.x)
     if blk < Int(columns_arg) // 32:
         var base = Int(src_arg) + blk * 32
