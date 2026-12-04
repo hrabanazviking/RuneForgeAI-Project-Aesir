@@ -49,6 +49,12 @@ def test_local_json() raises:
     var chat = OllamaRequest("{\"model\":\"gemma4-e2b\",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"},{\"role\":\"assistant\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"Offline?\"}]}")
     if not chat.has_messages or chat.system != "Be brief." or "Assistant: Hi" not in chat.chat_prompt or not chat.chat_prompt.endswith("User: Offline?\n"):
         raise Error("Ollama chat request parsing failed")
+    var skein = OllamaRequest("{\"model\":\"e2b-heretic:latest\",\"stream\":false,\"format\":\"json\",\"keep_alive\":\"5m\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}],\"options\":{\"num_predict\":1200,\"temperature\":0.1}}")
+    if skein.format != "json" or skein.keep_alive != "5m" or skein.num_predict != 1200 or not skein.has_messages:
+        raise Error("Ollama production Skein payload (format/keep_alive) parsing failed")
+    var schema = OllamaRequest("{\"model\":\"m\",\"format\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\",null,true,1.5]}},\"required\":[\"x\"]},\"keep_alive\":-1,\"prompt\":\"Hi\"}")
+    if schema.format != "json-schema" or schema.keep_alive != "-1" or schema.prompt != "Hi":
+        raise Error("Ollama JSON-schema format / numeric keep_alive parsing failed")
     var openai_chat = OpenAIRequest("{\"model\":\"gemma4-e2b\",\"stream\":true,\"max_tokens\":32,\"temperature\":0.7,\"top_p\":0.9,\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Offline?\"}]}")
     if (not openai_chat.has_messages or not openai_chat.stream
             or openai_chat.max_tokens != 32
@@ -82,6 +88,10 @@ def test_local_json() raises:
         "{\"model\":\"m\",\"options\":{\"mirostat\":1}}",
         "{\"model\":\"m\",\"stream\":null}",
         "{\"model\":\"m\",\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}",
+        "{\"model\":\"m\",\"format\":\"yaml\"}",
+        "{\"model\":\"m\",\"format\":42}",
+        "{\"model\":\"m\",\"format\":{\"type\":\"object\",}}",
+        "{\"model\":\"m\",\"keep_alive\":true}",
     ]
     for source in ollama_cases:
         var rejected = False

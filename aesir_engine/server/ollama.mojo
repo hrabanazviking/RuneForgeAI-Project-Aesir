@@ -1,7 +1,9 @@
 """Bounded Ollama request subset and response serialization.
 
 Only the non-streaming endpoints implemented by the native single-session
-service are represented here. Unknown request fields and options fail closed.
+service are represented here. Unknown request fields and options fail closed,
+except `format` and `keep_alive`: both are accepted and passed through (see
+OllamaRequest._parse_format / _parse_keep_alive for why ignoring them is safe).
 """
 from aesir import NativeSamplingConfig, bounded_decimal
 from std.collections import InlineArray
@@ -38,6 +40,8 @@ struct OllamaRequest:
     var system: String
     var chat_prompt: String
     var stream: Bool
+    var format: String
+    var keep_alive: String
     var num_ctx: Int
     var num_predict: Int
     var sampling: NativeSamplingConfig
@@ -53,6 +57,8 @@ struct OllamaRequest:
         self.system = ""
         self.chat_prompt = ""
         self.stream = True
+        self.format = ""
+        self.keep_alive = ""
         self.num_ctx = 0
         self.num_predict = 0
         self.sampling = defaults
@@ -80,6 +86,10 @@ struct OllamaRequest:
                     self.system = parser.string()
                 elif name == "stream":
                     self.stream = parser.boolean()
+                elif name == "format":
+                    self._parse_format(parser)
+                elif name == "keep_alive":
+                    self._parse_keep_alive(parser)
                 elif name == "options":
                     self._parse_options(parser)
                 elif name == "messages":
@@ -102,6 +112,101 @@ struct OllamaRequest:
         if "system" not in seen and self.system == "":
             self.system = default_system
         self.sampling.validate()
+
+    def _parse_format(mut self, mut parser: FlatJSON) raises:
+        """Accept Ollama's `format` field as a pass-through (G1, Skein seat).
+
+        Ollama allows two shapes: the string "json" (or "" for no format)
+        and a JSON Schema object. Neither is applied to generation: Aesir
+        has no JSON-constrained decoding, and the Skein client's own strict
+        parser is the real output gate, so pass-through cannot silently
+        change semantics the client relies on. The string form is stored
+        verbatim; a schema object is validated as bounded JSON, skipped,
+        and recorded as the marker "json-schema". Any other shape or a
+        named format other than "json" still fails closed.
+        """
+        parser.space()
+        if parser.peek() == 34:
+            var value = parser.string()
+            if value != "" and value != "json":
+                raise Error("Ollama format string must be \"json\" or empty")
+            self.format = value
+        elif parser.peek() == 123:
+            self._skip_value(parser, 0)
+            self.format = "json-schema"
+        else:
+            raise Error("Ollama format must be a string or a JSON schema object")
+
+    def _parse_keep_alive(mut self, mut parser: FlatJSON) raises:
+        """Accept Ollama's `keep_alive` field as a pass-through (G1).
+
+        Ollama allows a duration string ("5m", "-1", "0") or a number of
+        seconds. Aesir is a single-session server whose model is loaded at
+        startup and never unloaded, so keep-alive has no effect to apply;
+        the value is only recorded. Any other shape fails closed.
+        """
+        parser.space()
+        if parser.peek() == 34:
+            self.keep_alive = parser.string()
+            if self.keep_alive.byte_length() > 64:
+                raise Error("Ollama keep_alive string exceeds 64 bytes")
+        elif parser.peek() == 45 or (parser.peek() >= 48 and parser.peek() <= 57):
+            self.keep_alive = parser.number()
+        else:
+            raise Error("Ollama keep_alive must be a duration string or seconds")
+
+    def _skip_value(self, mut parser: FlatJSON, depth: Int) raises:
+        """Consume one bounded JSON value of any shape (for pass-through fields)."""
+        if depth > 16:
+            raise Error("Ollama pass-through JSON nesting exceeds 16")
+        parser.space()
+        var byte = parser.peek()
+        if byte == 34:
+            _ = parser.string()
+            return
+        if byte == 123:
+            parser.position += 1
+            parser.space()
+            var count = 0
+            if parser.peek() != 125:
+                while True:
+                    count += 1
+                    if count > 256:
+                        raise Error("Ollama pass-through object exceeds 256 fields")
+                    _ = parser.string()
+                    parser.take(58)
+                    self._skip_value(parser, depth + 1)
+                    parser.space()
+                    if parser.peek() != 44:
+                        break
+                    parser.position += 1
+            parser.take(125)
+            return
+        if byte == 91:
+            parser.position += 1
+            parser.space()
+            var count = 0
+            if parser.peek() != 93:
+                while True:
+                    count += 1
+                    if count > 256:
+                        raise Error("Ollama pass-through array exceeds 256 items")
+                    self._skip_value(parser, depth + 1)
+                    parser.space()
+                    if parser.peek() != 44:
+                        break
+                    parser.position += 1
+            parser.take(93)
+            return
+        if byte == 116 or byte == 102:
+            _ = parser.boolean()
+            return
+        if byte == 110:
+            if parser.position + 4 <= parser.source.byte_length() and String(parser.source[byte=parser.position:parser.position + 4]) == "null":
+                parser.position += 4
+                return
+            raise Error("Malformed JSON null in Ollama pass-through value")
+        _ = parser.number()
 
     def _parse_options(mut self, mut parser: FlatJSON) raises:
         parser.take(123)
