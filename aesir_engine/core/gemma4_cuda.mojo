@@ -9,7 +9,7 @@ from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
 from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
-from core.packed_projection import four_matvec_kernel
+from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
 from core.prompt_prefix import reusable_prompt_prefix
 from core.gemma4_kernels import (
@@ -139,8 +139,29 @@ struct Gemma4CUDASession(ControlledTextSession):
         return Floats(unsafe_from_address=Int(self.cache.unsafe_ptr()))
 
     def matvec(self, name: String, src: Int, dst: Int) raises:
+        # S5 (Aesir Speed Commission): K-quant tensors with columns % 256 == 0
+        # take the block kernel -- block addressing and the block scales (d,
+        # dmin) are hoisted per 256-element block and the group index is
+        # compile-time, so no per-element div/mod or runtime kind dispatch
+        # runs on the decode hot path. packed_block_group preserves
+        # packed_value's exact per-element arithmetic and the lane
+        # accumulation order matches the generic kernel (columns ascend in
+        # strides of 32 within and across blocks), so results are
+        # bit-identical; the same routing Llama3CUDASession.project already
+        # uses, and four_matvec_kernel's tile form is proven bit-exact
+        # against this serial path by test_gemma4_prefill. Anything else
+        # keeps the generic kernel verbatim.
         var t = self.model.tensors[name]
-        self.context.enqueue_function[matvec_kernel](self.w(), self.a(), Int64(t.offset), Int64(t.kind), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=(t.rows * 32 + 127) // 128, block_dim=128)
+        var grid = (t.rows * 32 + 127) // 128
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
+            if t.kind == 12:
+                self.context.enqueue_function[block_matvec_kernel[12]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+            elif t.kind == 13:
+                self.context.enqueue_function[block_matvec_kernel[13]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[block_matvec_kernel[14]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        else:
+            self.context.enqueue_function[matvec_kernel](self.w(), self.a(), Int64(t.offset), Int64(t.kind), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
 
     def norm(self, name: String, src: Int, dst: Int, width: Int, groups: Int = 1, scale: Float32 = 1) raises:
         var weight = -1
