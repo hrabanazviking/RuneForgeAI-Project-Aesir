@@ -16,6 +16,7 @@ from core.gemma4_kernels import (
     Bytes, Floats, embedding_kernel, matvec_kernel, norm_kernel,
     element_kernel, rope_kernel, cache_kernel, scores_kernel,
     softmax_kernel, attention_kernel, argmax_kernel,
+    attention_split_kernel, attention_merge_kernel,
 )
 
 # Disjoint regions within the session's device-only activation arena.
@@ -64,6 +65,7 @@ struct Gemma4CUDASession(ControlledTextSession):
     var stride: Int
     var logits_offset: Int
     var scores_offset: Int
+    var partials_offset: Int
     var control: GenerationControl
     var reset_required: Bool
 
@@ -80,6 +82,10 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.stride = LOGITS
         self.logits_offset = self.stride * self.prefill_batch
         self.scores_offset = self.logits_offset + 262144
+        # S8: split-K partials live after the scores region (scores hold
+        # heads*context floats, bounded by 8 heads x 32768 cap); partials
+        # 8 heads x 32 splits x 512 head_dim.
+        self.partials_offset = self.scores_offset + 8 * 32768
         if device_index < 0 or reserve_bytes < 0:
             raise Error("Invalid CUDA device index or memory reserve")
         self.model = PackedGGUF(path)
@@ -118,7 +124,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         var memory = gemma4_profile_memory_plan(Int(self.model.source.file_size), admitted_context, self.profile)
         memory.admit_observed(Int(self.context.get_memory_info()[0]), reserve_bytes)
         self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
-        self.activations = self.context.enqueue_create_buffer[DType.float32](self.scores_offset + self.profile.attention_heads * admitted_context)
+        self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * 32 * 512)
         self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
         self.host_output = self.context.enqueue_create_host_buffer[DType.int32](1)
@@ -352,7 +358,20 @@ struct Gemma4CUDASession(ControlledTextSession):
             var start = self.position + 1 - count
             self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
             self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
-            self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            if not local and count >= 1024:
+                # S8 split-K (flash-decoding): the serial attention scan is
+                # one thread per (head, dim) looping over the whole depth --
+                # the measured 6.7 us/depth-token slope lives in the global
+                # (window-uncapped) layers. Partition depth over 32 splits
+                # into partials, then merge in split order. Summation order
+                # differs from serial, so this path is float-tolerance, not
+                # bit-exact; local (SWA-512) layers and short depths keep
+                # the serial kernel verbatim.
+                comptime SPLITS = 32
+                self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
+                self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            else:
+                self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             self.matvec(prefix + "attn_output.weight", ATT, TEMP)
             self.norm(prefix + "post_attention_norm.weight", TEMP, TEMP, self.profile.hidden_size)
             self.element(1, X, TEMP, X, self.profile.hidden_size)

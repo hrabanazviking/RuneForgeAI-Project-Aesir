@@ -249,3 +249,62 @@ def argmax_kernel(a: Floats, output: Integers, logits_arg: Int64, count_arg: Int
     bad = warp.max(bad)
     if lane == 0:
         output.unsafe_store(0, selected if bad == 0 else Int32(-1))
+
+
+def attention_split_kernel(a: Floats, kv: Floats, scores_arg: Int64, partials_arg: Int64,
+                     offset_arg: Int64, capacity_arg: Int64, width_arg: Int64,
+                     query_heads_arg: Int64, kv_heads_arg: Int64,
+                     start_arg: Int64, count_arg: Int64, splits_arg: Int64):
+    # S8 split-K decode attention (flash-decoding partial stage): one thread
+    # per (head, split, dim); each thread accumulates the softmax-weighted V
+    # sum over only its split's slice of the depth range and writes a partial
+    # to a.partials. The serial attention_kernel accumulates the same terms
+    # in depth order in ONE thread per (head, dim); here the depth range is
+    # partitioned so depth parallelism scales with the split count. The FP
+    # summation order differs from serial (split-major in the merge), so
+    # results agree to float tolerance, not bit-exactly.
+    var scores = Int(scores_arg)
+    var partials = Int(partials_arg)
+    var offset = Int(offset_arg)
+    var capacity = Int(capacity_arg)
+    var width = Int(width_arg)
+    var query_heads = Int(query_heads_arg)
+    var kv_heads = Int(kv_heads_arg)
+    var start = Int(start_arg)
+    var count = Int(count_arg)
+    var splits = Int(splits_arg)
+    var i = Int(global_idx.x)
+    if i < query_heads * splits * width:
+        var j = i % width
+        var item = i // width
+        var split = item % splits
+        var head = item // splits
+        var kv_head = head * kv_heads // query_heads
+        var chunk = (count + splits - 1) // splits
+        var t_begin = split * chunk
+        var t_end = min(count, t_begin + chunk)
+        var total: Float32 = 0
+        var base = offset + capacity * kv_heads * width + kv_head * width + j
+        for t in range(t_begin, t_end):
+            var slot = (start + t) % capacity
+            total += a.unsafe_load(scores + head * count + t) * kv.unsafe_load(base + slot * kv_heads * width)
+        a.unsafe_store(partials + item * width + j, total)
+
+
+def attention_merge_kernel(a: Floats, partials_arg: Int64, dst_arg: Int64,
+                     width_arg: Int64, query_heads_arg: Int64, splits_arg: Int64):
+    # S8 split-K merge: one thread per (head, dim) sums the split partials
+    # in split order (deterministic) into the attention output.
+    var partials = Int(partials_arg)
+    var dst = Int(dst_arg)
+    var width = Int(width_arg)
+    var query_heads = Int(query_heads_arg)
+    var splits = Int(splits_arg)
+    var i = Int(global_idx.x)
+    if i < query_heads * width:
+        var head = i // width
+        var j = i % width
+        var total: Float32 = 0
+        for s in range(splits):
+            total += a.unsafe_load(partials + (head * splits + s) * width + j)
+        a.unsafe_store(dst + i, total)
