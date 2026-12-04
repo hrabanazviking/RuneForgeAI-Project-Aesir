@@ -6,11 +6,21 @@ All offsets and extents must be validated by the loader/session before launch.
 from std.memory import Pointer, bitcast
 from std.gpu import global_idx
 from std.gpu.primitives import warp
-from std.math import sqrt, exp, log, cos, sin, tanh, isfinite
+from std.math import sqrt, exp, log, cos, sin, isfinite
 from core.packed_quantization import Bytes, packed_value
 @always_inline
 def fast_fast_tanh(x: Float32) -> Float32:
-    return tanh(x)
+    # Exp-based tanh: std tanh lowers to tanh.approx.f32 (PTX ISA 7.0+),
+    # which the sm_75 target's PTX .version 6.3 header makes un-JIT-able
+    # (CUDA_ERROR_INVALID_PTX). Clamp keeps exp() finite; tanh(15) is 1.0
+    # to float32 precision, so saturation matches the hardware approx.
+    var clamped = x
+    if clamped > 15.0:
+        clamped = 15.0
+    elif clamped < -15.0:
+        clamped = -15.0
+    var e = exp(2.0 * clamped)
+    return (e - 1.0) / (e + 1.0)
 
 
 comptime Floats = Pointer[Float32, MutUntrackedOrigin]
@@ -85,7 +95,7 @@ def norm_kernel(w: Bytes, a: Floats, weight_arg: Int64, src_arg: Int64, dst_arg:
 
 @always_inline
 def fast_tanh(x: Float32) -> Float32:
-    return tanh(x)
+    return fast_fast_tanh(x)
 
 def element_kernel(w: Bytes, a: Floats, op_arg: Int64, src_arg: Int64, second_arg: Int64, dst_arg: Int64, count_arg: Int64, scale: Float32):
     var op = Int(op_arg)
