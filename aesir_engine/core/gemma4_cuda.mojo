@@ -488,6 +488,20 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.reused_prompt_tokens = 0
         if self.position == 0 and self.prefix_cache:
             reuse = reusable_prompt_prefix(self.cached_tokens, tokens)
+            # Prefix reuse is sound only while every cached position's KV
+            # is still in place. Local (sliding-window) layers store KV in
+            # a ring of 512 slots (cache_kernel: slot = position % 512),
+            # so a cached turn longer than 512 positions has overwritten
+            # its own early local KV with later positions' K/V. Reusing
+            # that prefix would make local attention read K/V belonging
+            # to other positions, corrupting logits for the whole turn
+            # (observed: degenerate repeats and instant-<turn|> empty
+            # 200s on repeated prompts after a long turn). Global layers
+            # (capacity = context) are unaffected. Cap: reuse only when
+            # the cached turn fits the local window, so no slot has been
+            # overwritten; longer cached turns re-prefill in full.
+            if len(self.cached_tokens) > 512:
+                reuse = 0
         var i = 0
         while i < len(tokens):
             var reason: String
