@@ -9,6 +9,7 @@ from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
 from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
+from core.packed_projection import four_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
 from core.gemma4_kernels import (
     Bytes, Floats, embedding_kernel, matvec_kernel, norm_kernel,
@@ -55,13 +56,26 @@ struct Gemma4CUDASession(ControlledTextSession):
     var committed_tokens: List[Int]
     var decoder: RuneStreamDecoder
     var sampler: NativeCUDASampler
+    var prefill_batch: Int
+    var stride: Int
+    var logits_offset: Int
+    var scores_offset: Int
     var control: GenerationControl
     var reset_required: Bool
 
     def __init__(out self, path: String, context_length: Int = 0,
                  device_index: Int = 0, reserve_bytes: Int = 268435456,
-                 sampling: NativeSamplingConfig = NativeSamplingConfig()) raises:
+                 sampling: NativeSamplingConfig = NativeSamplingConfig(),
+                 prefill_batch: Int = 0) raises:
         sampling.validate()
+        if prefill_batch != 0 and prefill_batch != 1 and prefill_batch != 4 and prefill_batch != 8 and prefill_batch != 16:
+            raise Error("Gemma 4 prefill batch must be auto, one, four, eight or sixteen")
+        # Auto = tile 8: measured best at 462 tokens and within noise of
+        # tile 16 at 1,826 (S3 timing sweep, 2026-12-04).
+        self.prefill_batch = 8 if prefill_batch == 0 else prefill_batch
+        self.stride = LOGITS
+        self.logits_offset = self.stride * self.prefill_batch
+        self.scores_offset = self.logits_offset + 262144
         if device_index < 0 or reserve_bytes < 0:
             raise Error("Invalid CUDA device index or memory reserve")
         self.model = PackedGGUF(path)
@@ -97,7 +111,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         var memory = gemma4_profile_memory_plan(Int(self.model.source.file_size), admitted_context, self.profile)
         memory.admit_observed(Int(self.context.get_memory_info()[0]), reserve_bytes)
         self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
-        self.activations = self.context.enqueue_create_buffer[DType.float32](SCORES + self.profile.attention_heads * admitted_context)
+        self.activations = self.context.enqueue_create_buffer[DType.float32](self.scores_offset + self.profile.attention_heads * admitted_context)
         self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
         self.host_output = self.context.enqueue_create_host_buffer[DType.int32](1)
@@ -133,6 +147,144 @@ struct Gemma4CUDASession(ControlledTextSession):
     def embed(self, name: String, token: Int, dst: Int, scale: Float32) raises:
         var t = self.model.tensors[name]
         self.context.enqueue_function[embedding_kernel](self.w(), self.a(), Int64(t.offset), Int64(t.kind), Int64(t.columns), Int64(token), Int64(dst), scale, grid_dim=(t.columns + 127) // 128, block_dim=128)
+
+    def project_tile(self, name: String, src: Int, dst: Int) raises:
+        """One dequant pass over the weight, applied to every tile token.
+
+        K-quant tensors with columns % 256 == 0 take the tiled kernel
+        (reduction order preserved, so results match the serial matvec
+        bit-for-bit); anything else falls back to per-token matvecs at
+        each tile base, which is the serial computation verbatim."""
+        var t = self.model.tensors[name]
+        var grid = (t.rows + 3) // 4
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
+            if self.prefill_batch == 16:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+            elif self.prefill_batch == 8:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+            else:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+        else:
+            for token in range(self.prefill_batch):
+                var base = token * self.stride
+                self.matvec(name, base + src, base + dst)
+
+    def prefill_tile(mut self, tokens: List[Int], start: Int) raises:
+        """Admit one tile of prompt tokens with batched projections.
+
+        Mirrors forward() layer-for-layer: embeddings, PLE merge, norms,
+        element ops, rope and KV writes run per tile token at its own
+        arena base; the projections dequantize each weight once for the
+        whole tile; attention stays per-token sequential over the
+        shared scores buffer with the serial causal count, so a tile
+        token attends to exactly the KV the serial path would give it.
+        No logits are produced; the caller keeps the final prompt
+        token on forward()."""
+        var batch = self.prefill_batch
+        if not self.healthy or (batch != 4 and batch != 8 and batch != 16):
+            raise Error("Tiled prefill requires a healthy admitted tile")
+        if start < 0 or start > len(tokens) - batch or self.position > self.context_length - batch:
+            raise Error("Tiled prefill exceeds input or context bounds")
+        for t in range(batch):
+            if tokens[start + t] < 0 or tokens[start + t] >= self.profile.vocabulary_size:
+                raise Error("Prefill token exceeds vocabulary")
+        self.healthy = False
+        var hidden = self.profile.hidden_size
+        var ple_width = self.profile.layer_count * self.profile.per_layer_input_size
+        for t in range(batch):
+            var base = t * self.stride
+            var token = tokens[start + t]
+            self.sampler.record(token)
+            self.embed("token_embd.weight", token, base + X, sqrt(Float32(hidden)))
+            self.embed("per_layer_token_embd.weight", token, base + PLE, 16)
+        self.project_tile("per_layer_model_proj.weight", X, PLE_TEMP)
+        for t in range(batch):
+            var base = t * self.stride
+            self.norm("per_layer_proj_norm.weight", base + PLE_TEMP, base + PLE_TEMP, self.profile.per_layer_input_size, self.profile.layer_count, 1.0 / sqrt(Float32(hidden)))
+            self.element(1, base + PLE, base + PLE_TEMP, base + PLE, ple_width, 1.0 / sqrt(Float32(2)))
+        for layer in range(self.profile.layer_count):
+            var prefix = "blk." + String(layer) + "."
+            var local = self.profile.is_local(layer)
+            var width = self.profile.head_dim(layer)
+            var capacity = 512 if local else self.context_length
+            var factors = -1 if local else self.model.tensors["rope_freqs.weight"].offset
+            var freq_base = Float32(10000 if local else 1000000)
+            var kv_layer = self.profile.kv_layer(layer)
+            var kv_offset = self.kv_offsets[kv_layer]
+            for t in range(batch):
+                var base = t * self.stride
+                self.norm(prefix + "attn_norm.weight", base + X, base + N, hidden)
+            self.project_tile(prefix + "attn_q.weight", N, Q)
+            for t in range(batch):
+                var base = t * self.stride
+                var position = self.position + t
+                self.norm(prefix + "attn_q_norm.weight", base + Q, base + Q, width, self.profile.attention_heads)
+                self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + Q), Int64(width), Int64(self.profile.attention_heads), Int64(position), freq_base, Int64(factors), grid_dim=(width * self.profile.attention_heads // 2 + 127) // 128, block_dim=128)
+            if self.profile.owns_kv(layer):
+                self.project_tile(prefix + "attn_k.weight", N, K)
+                self.project_tile(prefix + "attn_v.weight", N, V)
+                var kv_width = width * self.profile.kv_heads
+                for t in range(batch):
+                    var base = t * self.stride
+                    var position = self.position + t
+                    self.norm(prefix + "attn_k_norm.weight", base + K, base + K, width, self.profile.kv_heads)
+                    self.norm("", base + V, base + V, width, self.profile.kv_heads)
+                    self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + K), Int64(width), Int64(self.profile.kv_heads), Int64(position), freq_base, Int64(factors), grid_dim=(kv_width // 2 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(base + K), Int64(base + V), Int64(kv_offset), Int64(capacity), Int64(kv_width), Int64(position), grid_dim=(kv_width + 127) // 128, block_dim=128)
+            for t in range(batch):
+                var base = t * self.stride
+                var position = self.position + t
+                var count = min(position + 1, capacity)
+                var start_pos = position + 1 - count
+                self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(base + ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            self.project_tile(prefix + "attn_output.weight", ATT, TEMP)
+            for t in range(batch):
+                var base = t * self.stride
+                self.norm(prefix + "post_attention_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.norm(prefix + "ffn_norm.weight", base + X, base + N, hidden)
+            self.project_tile(prefix + "ffn_up.weight", N, UP)
+            self.project_tile(prefix + "ffn_gate.weight", N, GATE)
+            for t in range(batch):
+                var base = t * self.stride
+                self.element(2, base + GATE, base + UP, base + UP, self.profile.ffn_size(layer))
+            self.project_tile(prefix + "ffn_down.weight", UP, TEMP)
+            for t in range(batch):
+                var base = t * self.stride
+                self.norm(prefix + "post_ffw_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+            self.project_tile(prefix + "inp_gate.weight", X, N)
+            for t in range(batch):
+                var base = t * self.stride
+                self.element(2, base + N, base + PLE + layer * self.profile.per_layer_input_size, base + N, self.profile.per_layer_input_size)
+            self.project_tile(prefix + "proj.weight", N, TEMP)
+            for t in range(batch):
+                var base = t * self.stride
+                self.norm(prefix + "post_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.element(3, base + X, self.model.tensors[prefix + "layer_output_scale.weight"].offset, base + X, hidden)
+        self.context.synchronize()
+        for t in range(batch):
+            self.committed_tokens.append(tokens[start + t])
+        self.position += batch
+        self.healthy = True
 
     def forward(mut self, token: Int, need_logits: Bool = True) raises -> Int:
         if not self.healthy:
@@ -170,9 +322,9 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(K), Int64(V), Int64(kv_offset), Int64(capacity), Int64(kv_width), Int64(self.position), grid_dim=(kv_width + 127) // 128, block_dim=128)
             var count = min(self.position + 1, capacity)
             var start = self.position + 1 - count
-            self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(SCORES), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
-            self.context.enqueue_function[softmax_kernel](self.a(), Int64(SCORES), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
-            self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(SCORES), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+            self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+            self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             self.matvec(prefix + "attn_output.weight", ATT, TEMP)
             self.norm(prefix + "post_attention_norm.weight", TEMP, TEMP, self.profile.hidden_size)
             self.element(1, X, TEMP, X, self.profile.hidden_size)
@@ -192,9 +344,9 @@ struct Gemma4CUDASession(ControlledTextSession):
         var result = -1
         if need_logits:
             self.norm("output_norm.weight", X, N, self.profile.hidden_size)
-            self.matvec("token_embd.weight", N, LOGITS)
-            self.element(4, LOGITS, 0, LOGITS, self.profile.vocabulary_size, 30)
-            self.sampler.select(self.a(), LOGITS, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), self.profile.vocabulary_size, -1, -1)
+            self.matvec("token_embd.weight", N, self.logits_offset)
+            self.element(4, self.logits_offset, 0, self.logits_offset, self.profile.vocabulary_size, 30)
+            self.sampler.select(self.a(), self.logits_offset, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), self.profile.vocabulary_size, -1, -1)
             self.context.enqueue_copy(self.host_output, self.output)
             self.context.synchronize()
             result = Int(self.host_output[0])
@@ -234,7 +386,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.finish_reason = ""
         self.decoder = RuneStreamDecoder()
         self.control.start()
-        for i in range(len(tokens)):
+        var i = 0
+        while i < len(tokens):
             var reason: String
             try:
                 reason = self.control.stop_reason()
@@ -247,7 +400,12 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.finish_reason = reason
                 self.pending_token = -1
                 raise Error("CUDA prefill " + reason + "; explicit reset required")
+            if self.prefill_batch > 1 and len(tokens) - 1 - i >= self.prefill_batch:
+                self.prefill_tile(tokens, i)
+                i += self.prefill_batch
+                continue
             self.pending_token = self.forward(tokens[i], i == len(tokens) - 1)
+            i += 1
         self.generating = True
 
     def reset(mut self) raises:
@@ -284,8 +442,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         for token in tokens:
             if token < 0 or token >= self.profile.vocabulary_size:
                 raise Error("Saved conversation token is outside the model vocabulary")
-        for token in tokens:
-            _ = self.forward(token, False)
+        var restored = 0
+        while restored < len(tokens):
+            if self.prefill_batch > 1 and len(tokens) - restored >= self.prefill_batch:
+                self.prefill_tile(tokens, restored)
+                restored += self.prefill_batch
+            else:
+                _ = self.forward(tokens[restored], False)
+                restored += 1
         self.sampler.draws = UInt64(sampler_draws)
         self.pending_token = -1
         self.prompt_tokens = 0
