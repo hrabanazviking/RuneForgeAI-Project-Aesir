@@ -476,7 +476,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                     else:
                         status = 404
             except error:
-                if response_started and session.status().generating:
+                if session.status().generating:
                     try:
                         _ = session.cancel()
                     except:
@@ -511,7 +511,18 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
             _ = external_call["fflush", Int32](Int(0))
             _ = client
             if not session.status().healthy or session.status().generating:
-                raise Error("Native session failed; service stopped")
+                # A failed or timed-out request fails that request only.
+                # Best-effort recovery: cancel any generation the error
+                # path left running, then keep serving. A session that
+                # stays unusable fails later requests individually at
+                # reset/begin_turn; the process must not die with it.
+                if session.status().generating:
+                    try:
+                        _ = session.cancel()
+                    except:
+                        pass
+                print("[service] session failure isolated to request " + String(sequence) + "; service continues")
+                _ = external_call["fflush", Int32](Int(0))
         except:
             if stop.stop_reason() != "":
                 break

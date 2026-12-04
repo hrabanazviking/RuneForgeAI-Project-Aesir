@@ -328,7 +328,13 @@ struct Gemma4CUDASession(ControlledTextSession):
         if stop != "":
             return self.cancel(stop)
         var token = self.pending_token
-        if token == self.tokenizer.vocabulary.eos_token_id or token == self.tokenizer.control("<eos>"):
+        # Gemma 4 chat turns end with <turn|> (id 106 in the E2B GGUF),
+        # not <eos>: the tokenizer's own append_message closes every
+        # message with <turn|>. Without this check the token was decoded
+        # as literal text and generation ran on into <turn|> repeats
+        # until the token/timeout budget was exhausted. The Llama 3
+        # session already stops on its end-of-turn token the same way.
+        if token == self.tokenizer.vocabulary.eos_token_id or token == self.tokenizer.control("<eos>") or token == self.tokenizer.control("<turn|>"):
             _ = self.forward(token, False)
             self.finish_reason = "eos"
             self.generating = False
