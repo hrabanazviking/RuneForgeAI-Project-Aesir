@@ -39,18 +39,19 @@ def block_matvec_kernel[kind: Int](
             a.unsafe_store(Int(dst_arg) + row, total)
 
 
-def four_matvec_kernel[kind: Int](
+def four_matvec_kernel[kind: Int, nt: Int = 4](
     w: Bytes, a: ProjectionFloats, base_arg: Int64, columns_arg: Int64,
     rows_arg: Int64, src_arg: Int64, dst_arg: Int64, stride_arg: Int64
 ):
-    """Decode once for four independent original-order row dot products."""
+    """Decode once for nt independent original-order row dot products."""
     comptime assert kind == 12 or kind == 13 or kind == 14
+    comptime assert nt == 4 or nt == 8 or nt == 16
     comptime block_bytes = 144 if kind == 12 else (176 if kind == 13 else 210)
     var row = Int(global_idx.x) // 32
     var lane = Int(global_idx.x) % 32
     var columns = Int(columns_arg)
     if row < Int(rows_arg):
-        var totals = InlineArray[Float32, 4](fill=0)
+        var totals = InlineArray[Float32, nt](fill=0)
         var first = Int(base_arg) + row * (columns // 256) * block_bytes
         for block in range(columns // 256):
             var p = first + block * block_bytes
@@ -60,9 +61,9 @@ def four_matvec_kernel[kind: Int](
                 dmin = w.unsafe_offset(p + 2).unsafe_bitcast[Float16]().unsafe_load().cast[DType.float32]()
             comptime for group in range(8):
                 var value = packed_block_group[kind, group](w, p, lane, d, dmin)
-                comptime for token in range(4):
+                comptime for token in range(nt):
                     totals[token] += value * a.unsafe_load(Int(src_arg) + token * Int(stride_arg) + block * 256 + group * 32 + lane)
-        comptime for token in range(4):
+        comptime for token in range(nt):
             var total = warp.sum(totals[token])
             if lane == 0:
                 a.unsafe_store(Int(dst_arg) + token * Int(stride_arg) + row, total)
