@@ -116,6 +116,9 @@ def element_kernel(w: Bytes, a: Floats, op_arg: Int64, src_arg: Int64, second_ar
             value *= packed_value(w, second, 0, 0)
         elif op == 4:
             value = scale * fast_tanh(value / scale)
+        else:
+            # Hardening L2: unknown op poisons instead of identity-copy.
+            value = bitcast[DType.float32](UInt32(0x7fc00000))
         a.unsafe_store(dst + i, value)
 
 
