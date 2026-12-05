@@ -553,6 +553,27 @@ struct Gemma4CUDASession(ControlledTextSession):
             raise Error("Cannot configure a busy or failed CUDA session")
         self.sampler.configure(sampling)
 
+    def configure_output(mut self, output_mode: String) raises:
+        # U1 conformance shim (named row U1-CONFORM-1): main's
+        # ControlledTextSession trait gained configure_output; main's full
+        # boolean-grammar implementation lives in the deferred gemma4_cuda
+        # conflict and is U5's work. Fail closed on any non-empty mode
+        # rather than silently ignoring it.
+        if not self.healthy or self.generating:
+            raise Error("Cannot configure output on a busy or failed CUDA session")
+        if output_mode != "":
+            raise Error("Unsupported structured output mode")
+
+    def configure_tool(mut self, name: String, description: String) raises:
+        # U1 conformance shim (named row U1-CONFORM-1, cont.): main's trait
+        # also gained configure_tool; main's Gemma tool-template
+        # implementation is part of the deferred gemma4_cuda conflict (U5).
+        # Fail closed on any tool request rather than silently ignoring it.
+        if not self.healthy or self.generating:
+            raise Error("Cannot configure a tool on a busy or failed CUDA session")
+        if name != "" or description != "":
+            raise Error("Tool configuration is not available on the unified tree until U5")
+
     def configure_control(mut self, timeout_ms: Int = 0, cancel_fd: Int = -1) raises:
         if not self.healthy or self.generating:
             raise Error("Cannot configure a busy or failed CUDA session")
