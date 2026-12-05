@@ -15,18 +15,21 @@ struct Dp4aConfig(Copyable, ImplicitlyCopyable):
     var ffn: Int
     var down: Int
     var attn_out: Int
+    var rotate: Bool
     var exempt_lo: Int
     var exempt_hi: Int
 
     def __init__(out self, enabled: Bool = False, ffn: Int = -1,
                  down: Int = -1, attn_out: Int = -1,
-                 exempt_lo: Int = -1, exempt_hi: Int = -1):
+                 exempt_lo: Int = -1, exempt_hi: Int = -1,
+                 rotate: Bool = False):
         self.enabled = enabled
         self.ffn = ffn
         self.down = down
         self.attn_out = attn_out
         self.exempt_lo = exempt_lo
         self.exempt_hi = exempt_hi
+        self.rotate = rotate
 
     def validate(self) raises:
         for v in [self.ffn, self.down, self.attn_out]:
@@ -56,7 +59,7 @@ struct Dp4aConfig(Copyable, ImplicitlyCopyable):
         def tri(v: Int) -> String:
             return String("off") if v == 0 else (String("on") if v == 1 else String("inherit"))
         var layers = String("none") if self.exempt_lo < 0 else String(self.exempt_lo) + "-" + String(self.exempt_hi)
-        return "dp4a=" + (String("on") if self.enabled else String("off")) + "; ffn=" + tri(self.ffn) + "; down=" + tri(self.down) + "; attn_out=" + tri(self.attn_out) + "; exempt_layers=" + layers
+        return "dp4a=" + (String("on") if self.enabled else String("off")) + "; ffn=" + tri(self.ffn) + "; down=" + tri(self.down) + "; attn_out=" + tri(self.attn_out) + "; exempt_layers=" + layers + "; rot=" + (String("on") if self.rotate else String("off"))
 
 
 def dp4a_config_from_spec(spec: String) raises -> Dp4aConfig:
@@ -76,7 +79,14 @@ def dp4a_config_from_spec(spec: String) raises -> Dp4aConfig:
             raise Error("dp4a spec item must be key=value: " + String(parts[i]))
         var key = String(kv[0].strip())
         var val = String(kv[1].strip())
-        if key == "exempt":
+        if key == "rot":
+            if val == "on":
+                cfg.rotate = True
+            elif val == "off":
+                cfg.rotate = False
+            else:
+                raise Error("dp4a rot value must be on or off: " + val)
+        elif key == "exempt":
             var bounds = val.split("-")
             if len(bounds) != 2:
                 raise Error("dp4a exempt must be LO-HI")

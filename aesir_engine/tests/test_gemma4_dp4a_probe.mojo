@@ -50,7 +50,8 @@ def main() raises:
     session.configure_control(1200000)
     var staging = session.context.enqueue_create_host_buffer[DType.float32](session.logits_offset + VOCAB)
     var base = session.logits_offset
-    if mode == "probe":
+    if mode == "probe" or mode == "probetf":
+        var teacher_forced = mode == "probetf"
         var fp_logits = List[Float32]()
         var fp_tokens = List[Int]()
         var fp_gaps = List[Float32]()
@@ -126,7 +127,10 @@ def main() raises:
                 if pos < 8:
                     print("TOK path", path, "pos", pos, "token", top1)
                 if pos + 1 < positions:
-                    session.pending_token = session.forward(session.pending_token, True)
+                    if teacher_forced and path == 1:
+                        session.pending_token = session.forward(fp_tokens[pos], True)
+                    else:
+                        session.pending_token = session.forward(session.pending_token, True)
             session.generating = False
             session.reset()
             if path == 1:

@@ -11,7 +11,7 @@ from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.dp4a_config import Dp4aConfig
-from core.dp4a_projection import quantize_q8_kernel, dp4a_block_matvec_kernel
+from core.dp4a_projection import quantize_q8_kernel, dp4a_block_matvec_kernel, rotate_activation_kernel, dequant_fp_kernel, rotate_quantize_w_kernel, dp4a_rot_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
 from core.grammar import BooleanJSONGrammar
 from core.tool_use import validate_gemma_zero_arg_tool
@@ -86,6 +86,14 @@ struct Gemma4CUDASession(ControlledTextSession):
     var q8_src: Int
     var q8_columns: Int
     var dp4a_fallbacks: List[String]
+    var rot_q: DeviceBuffer[DType.uint8]
+    var rot_s: DeviceBuffer[DType.float32]
+    var rot_fp: DeviceBuffer[DType.float32]
+    var rot_act: DeviceBuffer[DType.float32]
+    var rot_ready: Bool
+    var rot_names: List[String]
+    var rot_qoff: List[Int]
+    var rot_soff: List[Int]
 
     def __init__(out self, path: String, context_length: Int = 0,
                  device_index: Int = 0, reserve_bytes: Int = 268435456,
@@ -152,6 +160,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         memory.admit_observed(Int(self.context.get_memory_info()[0]), reserve_bytes)
         self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
         self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * 32 * 512)
+        self.rot_q = self.context.enqueue_create_buffer[DType.uint8](1)
+        self.rot_s = self.context.enqueue_create_buffer[DType.float32](1)
+        self.rot_fp = self.context.enqueue_create_buffer[DType.float32](1)
+        self.rot_act = self.context.enqueue_create_buffer[DType.float32](65536)
+        self.rot_ready = False
+        self.rot_names = List[String]()
+        self.rot_qoff = List[Int]()
+        self.rot_soff = List[Int]()
         self.q8_bytes = self.context.enqueue_create_buffer[DType.uint8](65536)
         self.q8_scales = self.context.enqueue_create_buffer[DType.float32](8192)
         self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
@@ -225,6 +241,9 @@ struct Gemma4CUDASession(ControlledTextSession):
                     print("[dp4a] FP fallback (not admitted): " + name + " kind=" + String(t.kind) + " columns=" + String(t.columns))
             self.matvec(name, src, dst)
             return
+        if admitted and self.dp4a.rotate:
+            self.matvec_dp4a_rot(name, src, dst)
+            return
         # Quantise on every call: the arena regions are rewritten between
         # matvecs (per layer and per token), so a (src, columns) cache key
         # would silently reuse stale activations -- caught by the DP4A
@@ -241,6 +260,94 @@ struct Gemma4CUDASession(ControlledTextSession):
             self.context.enqueue_function[dp4a_block_matvec_kernel[13]](self.w(), self.a(), qb, qs, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
         else:
             self.context.enqueue_function[dp4a_block_matvec_kernel[14]](self.w(), self.a(), qb, qs, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+
+    def build_rotated_all(mut self) raises:
+        # H-1 harness: build the rotated Q8 weight copies for every admitted
+        # class tensor into session scratch (once). The staged GGUF and the
+        # FP / unrotated paths are untouched; rotation is exact in FP, so the
+        # only new error is the rotated weights' own per-32 int8 quantisation
+        # plus the rotated activations' per-32 int8 quantisation.
+        var suffixes = List[String]()
+        suffixes.append("attn_output.weight")
+        suffixes.append("ffn_up.weight")
+        suffixes.append("ffn_gate.weight")
+        suffixes.append("ffn_down.weight")
+        var names = List[String]()
+        var total_q = 0
+        var total_s = 0
+        var max_fp = 0
+        for layer in range(self.profile.layer_count):
+            var prefix = "blk." + String(layer) + "."
+            for si in range(len(suffixes)):
+                var nm = prefix + suffixes[si]
+                var t = self.model.tensors[nm]
+                var cls = 2 if si == 0 else (0 if si == 3 else 0)
+                if si == 1 or si == 2:
+                    cls = 0
+                elif si == 3:
+                    cls = 1
+                elif si == 0:
+                    cls = 2
+                var wanted = False
+                try:
+                    wanted = self.dp4a.class_enabled(cls) and not self.dp4a.layer_exempt(layer)
+                except:
+                    wanted = False
+                if wanted and (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
+                    names.append(nm)
+                    total_q += t.rows * t.columns
+                    total_s += t.rows * (t.columns // 32)
+                    if t.rows * t.columns > max_fp:
+                        max_fp = t.rows * t.columns
+        self.rot_q = self.context.enqueue_create_buffer[DType.uint8](total_q)
+        self.rot_s = self.context.enqueue_create_buffer[DType.float32](total_s)
+        self.rot_fp = self.context.enqueue_create_buffer[DType.float32](max_fp)
+        var fp = Floats(unsafe_from_address=Int(self.rot_fp.unsafe_ptr()))
+        var rq = Bytes(unsafe_from_address=Int(self.rot_q.unsafe_ptr()))
+        var rs = Floats(unsafe_from_address=Int(self.rot_s.unsafe_ptr()))
+        var qoff = 0
+        var soff = 0
+        for i in range(len(names)):
+            var nm = names[i]
+            var t = self.model.tensors[nm]
+            var elems = t.rows * t.columns
+            var grid = (elems + 127) // 128
+            if t.kind == 12:
+                self.context.enqueue_function[dequant_fp_kernel[12]](self.w(), fp, Int64(t.offset), Int64(t.columns), Int64(t.rows), grid_dim=grid, block_dim=128)
+            elif t.kind == 13:
+                self.context.enqueue_function[dequant_fp_kernel[13]](self.w(), fp, Int64(t.offset), Int64(t.columns), Int64(t.rows), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[dequant_fp_kernel[14]](self.w(), fp, Int64(t.offset), Int64(t.columns), Int64(t.rows), grid_dim=grid, block_dim=128)
+            var cgrid = (t.rows * (t.columns // 32) + 127) // 128
+            self.context.enqueue_function[rotate_quantize_w_kernel](fp, rq, rs, Int64(t.columns), Int64(t.rows), Int64(qoff), Int64(soff), Int64(t.offset), grid_dim=cgrid, block_dim=128)
+            self.rot_names.append(nm)
+            self.rot_qoff.append(qoff)
+            self.rot_soff.append(soff)
+            qoff += elems
+            soff += t.rows * (t.columns // 32)
+        self.context.synchronize()
+        self.rot_ready = True
+        print("[dp4a-rot] built rotated Q8 copies for", len(names), "tensors; q8_elems=", total_q)
+
+    def matvec_dp4a_rot(mut self, name: String, src: Int, dst: Int) raises:
+        var t = self.model.tensors[name]
+        if not self.rot_ready:
+            self.build_rotated_all()
+        var qi = -1
+        var si = -1
+        for i in range(len(self.rot_names)):
+            if self.rot_names[i] == name:
+                qi = self.rot_qoff[i]
+                si = self.rot_soff[i]
+        if qi < 0:
+            raise Error("dp4a-rot: no rotated copy for " + name)
+        var ra = Floats(unsafe_from_address=Int(self.rot_act.unsafe_ptr()))
+        self.context.enqueue_function[rotate_activation_kernel](self.a(), ra, Int64(src), Int64(t.columns), Int64(t.offset), grid_dim=(t.columns // 32 + 127) // 128, block_dim=128)
+        var qb = Bytes(unsafe_from_address=Int(self.q8_bytes.unsafe_ptr()))
+        var qs = Floats(unsafe_from_address=Int(self.q8_scales.unsafe_ptr()))
+        self.context.enqueue_function[quantize_q8_kernel](ra, qb, qs, Int64(src), Int64(t.columns), grid_dim=(t.columns // 32 + 127) // 128, block_dim=128)
+        var grid = (t.rows * 32 + 127) // 128
+        self.context.enqueue_function[dp4a_rot_matvec_kernel](self.a(), qb, qs, Bytes(unsafe_from_address=Int(self.rot_q.unsafe_ptr())), Floats(unsafe_from_address=Int(self.rot_s.unsafe_ptr())), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(qi), Int64(si), grid_dim=grid, block_dim=128)
 
     def norm(self, name: String, src: Int, dst: Int, width: Int, groups: Int = 1, scale: Float32 = 1) raises:
         var weight = -1
