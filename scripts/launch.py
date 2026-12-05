@@ -34,7 +34,8 @@ def digest(path):
 
 
 def source_fingerprint():
-    paths = [ROOT / "pixi.toml", ROOT / "pixi.lock", ROOT / "scripts/launch.py"]
+    paths = [ROOT / "pixi.toml", ROOT / "pixi.lock", ROOT / "scripts/launch.py",
+             ROOT / "aesir_engine" / "thread_par.c"]
     paths += sorted((ROOT / "aesir_engine").rglob("*.mojo"))
     if not (ROOT / "aesir_engine/main.mojo").is_file():
         raise ValueError("Missing aesir_engine/main.mojo; use a complete checkout.")
@@ -63,12 +64,53 @@ def validate_build():
             raise ValueError("Build executable checksum mismatch")
         if not os.access(binary, os.X_OK):
             raise ValueError("Build executable permission is missing")
+        if not (BUILD / "libaesir_par.so").is_file():
+            raise ValueError("Parallel-for shim library missing beside the build")
         for name in RUNTIME_LIBS:
             if not (ROOT / ".pixi/envs/default/lib" / name).is_file():
                 raise ValueError(f"Prepared runtime library missing: {name}")
         return binary
     except (OSError, ValueError) as error:
         raise ValueError(f"Local build unavailable: {error}. {REBUILD}") from error
+
+
+def prepare_par_bridge(temp):
+    """Stages libaesir_par.so (the QS-1.3 persistent-pool pthread
+    parallel-for shim, aesir_engine/thread_par.c) for the launcher link.
+
+    Ported from the qs/hip-serve line (commit 1213fe45) and adapted to
+    this line's launch.py, which has no Hailo staging: a prebuilt
+    library (work/libaesir_par.so, or $AESIR_PAR_LIB_DIR) is preferred;
+    otherwise thread_par.c is compiled with the host C compiler. The
+    engine's CPU paths degrade to serial execution if the shim
+    misbehaves at runtime, but the canonical binary links against it,
+    so a build without any way to produce it fails here rather than
+    at link time.
+    """
+    candidates = []
+    env_dir = os.environ.get("AESIR_PAR_LIB_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "libaesir_par.so")
+    candidates.append(ROOT / "work" / "libaesir_par.so")
+    staged = Path(temp) / "libaesir_par.so"
+    for candidate in candidates:
+        if candidate.is_file():
+            shutil.copyfile(candidate, staged)
+            return staged
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if not compiler:
+        raise ValueError(
+            "Parallel-for shim unavailable and no C compiler found to "
+            "build it; previous build preserved."
+        )
+    status = subprocess.run(
+        [compiler, "-std=c11", "-O2", "-fPIC", "-shared",
+         str(ROOT / "aesir_engine" / "thread_par.c"), "-o", str(staged),
+         "-lpthread"]
+    ).returncode
+    if status:
+        raise ValueError("Parallel-for shim build failed; previous build preserved.")
+    return staged
 
 
 def build(target):
@@ -87,9 +129,13 @@ def build(target):
         before = source_fingerprint()
         with tempfile.TemporaryDirectory(prefix="staging-", dir=BUILD) as temp:
             binary = Path(temp) / "aesir"
+            par_lib = prepare_par_bridge(temp)
             command = [pixi, "run", "--frozen", "--no-install", "--offline",
                        "--executable", "mojo", "build", "--target-accelerator",
-                       target, "aesir_engine/main.mojo", "-o", str(binary)]
+                       target, "-I", str(ROOT),
+                       "-Xlinker", f"-L{temp}", "-Xlinker", "-laesir_par",
+                       "-Xlinker", "-rpath", "-Xlinker", "$ORIGIN",
+                       "aesir_engine/main.mojo", "-o", str(binary)]
             process = subprocess.Popen(command, cwd=ROOT, start_new_session=True)
             try:
                 status = process.wait()
@@ -112,6 +158,7 @@ def build(target):
             # A crash between these replacements leaves a mismatched pair that
             # launch refuses. This is a local cache, not a durable model store.
             os.replace(binary, BUILD / "aesir")
+            os.replace(par_lib, BUILD / "libaesir_par.so")
             os.replace(staged_manifest, BUILD / "manifest.json")
     print(f"Built and recorded local executable: {BUILD / 'aesir'}")
 
