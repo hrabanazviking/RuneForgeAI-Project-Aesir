@@ -38,6 +38,11 @@ def quantize_q8_kernel(
     end-to-end number (error is accumulation-dominated, not outlier-
     dominated), so the design's per-32 form stands."""
     var blk = Int(global_idx.x)
+    if Int(columns_arg) % 32 != 0:
+        # Hardening L4: a %32 tail must never leave stale q8 bytes; poison scale.
+        if blk == 0:
+            s.unsafe_store(Int(src_arg) // 32, bitcast[DType.float32](UInt32(0x7fc00000)))
+        return
     if blk < Int(columns_arg) // 32:
         var base = Int(src_arg) + blk * 32
         var mx: Float32 = 0

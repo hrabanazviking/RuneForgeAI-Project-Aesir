@@ -194,7 +194,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         # tensor name -- no silent fallback.
         var t = self.model.tensors[name]
         var wanted = self.dp4a.class_enabled(cls) and not self.dp4a.layer_exempt(layer)
-        var admitted = wanted and (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0 and src % 32 == 0 and t.columns <= 65536
+        var admitted = wanted and (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0 and t.columns % 32 == 0 and src % 32 == 0 and t.columns <= 65536 and src + t.columns <= 65536 and src // 32 + t.columns // 32 <= 8192
         if not admitted:
             if wanted:
                 var seen = False
