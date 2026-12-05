@@ -6,12 +6,41 @@
 # deep and still, providing the sacred space for the engine's thoughts to manifest.
 
 from std.memory.alloc import alloc, dealloc, Layout
-from std.memory import Pointer, unsafe_memset_zero
+from std.memory import Pointer, bitcast, unsafe_memset_zero
 from std.math import exp, max
 
 comptime f16 = DType.float16
 comptime f32 = DType.float32
 comptime int4 = DType.int8  # Mojo natively handles down to int8, we bitshift for int4
+
+
+# ---------------------------------------------------------------------------
+# S-089: BF16 conversion primitives — the vision line's BF16-at-load
+# conversion, generalized. BF16 -> F32 is exact (the BF16 bit pattern is
+# the high half of the F32 pattern); F32 -> F16 then rounds exactly as
+# the F32 route does. These are the single definition of the conversion:
+# the GGUF loader's BF16 branch routes through convert_bf16_to_f16, and
+# core/compute's direct BF16 GEMM decodes through bf16_bits_to_f32.
+# ---------------------------------------------------------------------------
+
+def bf16_bits_to_f32(bits: UInt16) -> Float32:
+    """Exact BF16 -> F32 widening of one element's raw bits."""
+    return bitcast[DType.float32](UInt32(bits) << 16)
+
+
+def bf16_bits_to_f16(bits: UInt16) -> Scalar[f16]:
+    """BF16 -> F16 conversion of one element (widen exactly, then round)."""
+    return bf16_bits_to_f32(bits).cast[f16]()
+
+
+def convert_bf16_to_f16(
+    source: Pointer[UInt16, MutUntrackedOrigin],
+    destination: Pointer[Scalar[f16], MutUntrackedOrigin],
+    count: Int,
+):
+    """Whole-buffer BF16 -> F16 conversion (the at-load conversion)."""
+    for index in range(count):
+        destination.unsafe_store(index, bf16_bits_to_f16(source.unsafe_load(index)))
 
 
 struct NPUBackendType(Copyable, ImplicitlyCopyable):
@@ -30,6 +59,7 @@ struct NPUBackendType(Copyable, ImplicitlyCopyable):
     comptime APPLE_NEURAL_ENGINE = 4
     comptime GENERIC_NPU = 5
     comptime INTEL_NPU = 6
+    comptime AMD_XDNA = 7
 
     var value: Int
 
@@ -72,6 +102,8 @@ struct NPUBackendType(Copyable, ImplicitlyCopyable):
             return "APPLE_NEURAL_ENGINE"
         elif self.value == 6:
             return "INTEL_NPU"
+        elif self.value == 7:
+            return "AMD_XDNA"
         else:
             return "GENERIC_NPU"
 
@@ -489,6 +521,14 @@ struct CompressedFormatType(Copyable, ImplicitlyCopyable):
     comptime IQ2_XXS = 24
     comptime TERNARY_155BIT = 25
     comptime TQ1_0 = 25  # Canonical GGML name for the ternary descriptor.
+    comptime IQ2_S = 26
+    comptime IQ3_S = 27
+    comptime IQ2_XS = 28
+    comptime IQ3_XXS = 29
+    comptime IQ4_NL = 30
+    comptime IQ4_XS = 31
+    comptime IQ1_M = 32
+    comptime TQ2_0 = 33
 
     var value: Int
 
@@ -564,6 +604,22 @@ struct CompressedFormatType(Copyable, ImplicitlyCopyable):
             return "IQ2_XXS"
         elif self.value == 25:
             return "TQ1_0"
+        elif self.value == 26:
+            return "IQ2_S"
+        elif self.value == 27:
+            return "IQ3_S"
+        elif self.value == 28:
+            return "IQ2_XS"
+        elif self.value == 29:
+            return "IQ3_XXS"
+        elif self.value == 30:
+            return "IQ4_NL"
+        elif self.value == 31:
+            return "IQ4_XS"
+        elif self.value == 32:
+            return "IQ1_M"
+        elif self.value == 33:
+            return "TQ2_0"
         return "UNKNOWN"
 
 
@@ -838,6 +894,18 @@ struct KVCache(Copyable):
     var max_seq_len: Int
     var hidden_dim: Int
     var num_layers: Int
+    # A-036: per-request sampler-time sink (ns, CLOCK_MONOTONIC deltas
+    # accumulated by the forward paths in core/inference.mojo at every
+    # sample_token_from_logits call site; read by AesirEngine to build
+    # the disjoint sample phase — see core/phase_timing.mojo).
+    var sample_ns_total: Int64
+    # A-045: teacher-forcing logit-row sink. When capture_logit_row
+    # is set, the per-position forward path in core/inference.mojo
+    # copies the final (scaled/softcapped, pre-sampling) logit row
+    # into last_logit_row. Off by default; read by the A-045 CPU
+    # parity battery driver. Same sink pattern as sample_ns_total.
+    var capture_logit_row: Bool
+    var last_logit_row: List[Float32]
 
     def __init__(
         out self,
@@ -851,6 +919,9 @@ struct KVCache(Copyable):
         self.max_seq_len = max_seq_len
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
+        self.sample_ns_total = 0
+        self.capture_logit_row = False
+        self.last_logit_row = List[Float32]()
 
         var cache_rows = num_layers * max_seq_len
         if cache_rows <= 0 or cache_rows // num_layers != max_seq_len:
@@ -881,6 +952,9 @@ struct KVCache(Copyable):
         self.max_seq_len = max_seq_len
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
+        self.sample_ns_total = 0
+        self.capture_logit_row = False
+        self.last_logit_row = List[Float32]()
 
         var cache_rows = num_layers * max_seq_len
         if cache_rows <= 0 or cache_rows // num_layers != max_seq_len:
@@ -902,6 +976,9 @@ struct KVCache(Copyable):
         self.max_seq_len = max_seq_len
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
+        self.sample_ns_total = 0
+        self.capture_logit_row = False
+        self.last_logit_row = List[Float32]()
 
     def __copyinit__(out self, existing: Self):
         self.k = existing.k
@@ -909,6 +986,9 @@ struct KVCache(Copyable):
         self.max_seq_len = existing.max_seq_len
         self.hidden_dim = existing.hidden_dim
         self.num_layers = existing.num_layers
+        self.sample_ns_total = existing.sample_ns_total
+        self.capture_logit_row = existing.capture_logit_row
+        self.last_logit_row = existing.last_logit_row.copy()
 
     @always_inline
     def append(
@@ -930,6 +1010,40 @@ struct KVCache(Copyable):
             raise Error("KVCache.append: key/val width mismatch")
         var offset = (layer_idx * self.max_seq_len + pos) * self.hidden_dim
         for c in range(self.hidden_dim):
+            self.k.data.unsafe_store(offset + c, key.data.unsafe_load(c))
+            self.v.data.unsafe_store(offset + c, val.data.unsafe_load(c))
+
+    @always_inline
+    def append_block(
+        mut self,
+        layer_idx: Int,
+        pos: Int,
+        key: RuneTensor[f16],
+        val: RuneTensor[f16],
+        batch_len: Int,
+    ) raises:
+        """Appends a block of batch_len consecutive positions at once.
+
+        Destinations are consecutive positions of one layer and sources
+        are the rows of row-major [batch_len, hidden_dim] tensors, so
+        the copy is a single flat run per tensor — byte-identical to
+        batch_len calls of append() at successive positions.
+        """
+        if layer_idx < 0 or layer_idx >= self.num_layers:
+            raise Error("KVCache.append_block: layer_idx out of bounds")
+        if pos < 0:
+            raise Error("KVCache.append_block: pos must be non-negative")
+        if batch_len <= 0:
+            raise Error("KVCache.append_block: batch_len must be positive")
+        if pos + batch_len > self.max_seq_len:
+            raise Error("KVCache.append_block: block exceeds fixed cache capacity")
+        if key.cols != self.hidden_dim or val.cols != self.hidden_dim:
+            raise Error("KVCache.append_block: key/val width mismatch")
+        if key.rows < batch_len or val.rows < batch_len:
+            raise Error("KVCache.append_block: key/val row count below batch_len")
+        var offset = (layer_idx * self.max_seq_len + pos) * self.hidden_dim
+        var total = batch_len * self.hidden_dim
+        for c in range(total):
             self.k.data.unsafe_store(offset + c, key.data.unsafe_load(c))
             self.v.data.unsafe_store(offset + c, val.data.unsafe_load(c))
 
@@ -1364,6 +1478,7 @@ struct MimirWell:
     var base_ptr: Pointer[Scalar[f16], MutUntrackedOrigin]
     var capacity: Int
     var offset: Int
+    var npu_backends: List[NPUBackendType]
 
     def __init__(out self, size_in_bytes: Int) raises:
         if size_in_bytes <= 0:
@@ -1373,6 +1488,7 @@ struct MimirWell:
         var allocation = alloc(Layout[Scalar[f16]](count=self.capacity))
         self.base_ptr = allocation^.unsafe_leak()
         self.offset = 0
+        self.npu_backends = List[NPUBackendType]()
         unsafe_memset_zero(self.base_ptr, self.capacity)
 
     def allocate(
@@ -1431,8 +1547,25 @@ struct MimirWell:
             return 0.0
         return (Float32(self.offset) / Float32(self.capacity)) * 100.0
 
-    def __deinit__(deinit self):
-        self.base_ptr.unsafe_free()
+    def probe_npu_realms(mut self):
+        """Runtime probe for edge/desktop NPU backends.
+
+        H011: the dlopen NPU stub retired — the dlopen-based runtime probe is gone.
+        This clears the backend list and reports nothing, a documented absence
+        until HAILBRU's real driver (H061+) repopulates it via genuine
+        device discovery.
+        """
+        self.npu_backends.clear()
+
+    # NOTE (case-75 hunt, 2026-10-28): MimirWell intentionally has NO
+    # freeing destructor. Wells are copied freely across the engine and
+    # RuneTensor views alias the arena for the process lifetime, so the
+    # arena must never be freed while any copy or view exists. A previous
+    # __deinit__ that called base_ptr.unsafe_free() freed shared arenas
+    # at scope exit; the recycled memory corrupted the allocator and
+    # segfaulted the counted suite in rag.cosine_similarity (the victim
+    # case). Arenas are process-lifetime allocations by design, matching
+    # the unsafe_leak in __init__.
 
 
 struct MimirStore(Copyable):
@@ -1559,6 +1692,8 @@ struct DeviceTopology(Copyable):
     var gpu_realms: List[GPURealmType]
     var physical_devices: List[PhysicalDevice]
     var last_gpu_discovery_status: DiscoveryStatus
+    var probe_failure_notes: List[String]
+    # Non-fatal notes recorded when a hardware-realm probe raises.
 
     def __init__(out self, num_devices: Int = 1):
         self.num_devices = max(1, num_devices)
@@ -1568,6 +1703,7 @@ struct DeviceTopology(Copyable):
         self.npu_backends = List[NPUBackendType]()
         self.gpu_realms = List[GPURealmType]()
         self.physical_devices = List[PhysicalDevice]()
+        self.probe_failure_notes = List[String]()
         self.last_gpu_discovery_status = DiscoveryStatus(
             DiscoveryStatus.NO_DEVICE
         )
@@ -1580,6 +1716,7 @@ struct DeviceTopology(Copyable):
         self.npu_backends = List[NPUBackendType]()
         self.gpu_realms = List[GPURealmType]()
         self.physical_devices = List[PhysicalDevice]()
+        self.probe_failure_notes = List[String]()
         self.last_gpu_discovery_status = DiscoveryStatus(
             DiscoveryStatus.NO_DEVICE
         )
@@ -1592,6 +1729,7 @@ struct DeviceTopology(Copyable):
         self.npu_backends = existing.npu_backends.copy()
         self.gpu_realms = existing.gpu_realms.copy()
         self.physical_devices = existing.physical_devices.copy()
+        self.probe_failure_notes = existing.probe_failure_notes.copy()
         self.last_gpu_discovery_status = (
             existing.last_gpu_discovery_status.copy()
         )
@@ -1601,14 +1739,14 @@ struct DeviceTopology(Copyable):
         self.npu_backends.clear()
 
     def probe_npu_realms(mut self):
-        """Runtime probe for edge/desktop NPU backends."""
-        self.npu_backends.clear()
-        from core.npu_gate import NPUGate
+        """Runtime probe for edge/desktop NPU backends.
 
-        for b_id in range(7):
-            var b = NPUBackendType(b_id)
-            if NPUGate.is_available(b) and NPUGate.get_device_count(b) > 0:
-                self.npu_backends.append(b)
+        H011: the dlopen NPU stub retired — the dlopen-based runtime probe is gone.
+        This clears the backend list and reports nothing, a documented absence
+        until HAILBRU's real driver (H061+) repopulates it via genuine
+        device discovery.
+        """
+        self.npu_backends.clear()
 
     def detect_gpu_realms(mut self):
         """Default constructor initialization (comptime safe)."""
@@ -1683,10 +1821,19 @@ struct DeviceTopology(Copyable):
         self.probe_npu_realms()
         try:
             self.probe_cuda_realm()
-        except:
-            pass
+        except e:
+            self.record_probe_failure(
+                "cuda_realm_probe_failed: " + String(e)
+            )
         self.probe_intel_realm()
         self.probe_amd_realm()
+
+    def record_probe_failure(mut self, note: String):
+        """Records a non-fatal hardware-realm probe note for later review.
+
+        Additive observability only: does not alter the discovery flow.
+        """
+        self.probe_failure_notes.append(note)
 
     def require_npu_backend(self, backend: NPUBackendType) raises:
         """

@@ -20,6 +20,32 @@ RUNTIME_LIBS = ("libKGENCompilerRTShared.so", "libAsyncRTMojoBindings.so",
                 "libMSupportGlobals.so", "libAsyncRTRuntimeGlobals.so")
 
 
+# Backend-explicit accelerator compile targets (A-028 target-flag audit).
+# MAX requires an explicit accelerator architecture at compile time on hosts
+# whose sources instantiate GPU gates (see A-002/A-003 ledgers); the target is
+# a compile-time arch only and never implies accelerator execution.
+#   NVIDIA CUDA targets: sm_<digits>   (e.g. sm_89 = Ada Lovelace)
+#   AMD ROCm targets:    gfx<digits>   (e.g. gfx1151 = Radeon 8060S, Strix Halo)
+NVIDIA_DEFAULT_TARGET = "sm_89"
+AMD_DEFAULT_TARGET = "gfx1151"
+
+
+def valid_target(target):
+    return (target.startswith("sm_") and target[3:].isdigit()) or (
+        target.startswith("gfx") and target[3:].isdigit())
+
+
+def default_target():
+    # Host-explicit default: an AMD ROCm compute node means the AMD target;
+    # an NVIDIA device means the NVIDIA target; otherwise keep the historical
+    # NVIDIA default rather than silently assuming AMD.
+    if Path("/dev/kfd").exists():
+        return AMD_DEFAULT_TARGET
+    if Path("/dev/nvidia0").exists() or shutil.which("nvidia-smi"):
+        return NVIDIA_DEFAULT_TARGET
+    return NVIDIA_DEFAULT_TARGET
+
+
 def digest(path):
     # Reject special files before opening; nonblocking/no-follow also closes the
     # final-component replacement window for a FIFO or symlink.
@@ -36,6 +62,12 @@ def digest(path):
 def source_fingerprint():
     paths = [ROOT / "pixi.toml", ROOT / "pixi.lock", ROOT / "scripts/launch.py"]
     paths += sorted((ROOT / "aesir_engine").rglob("*.mojo"))
+    stub = ROOT / "aesir_engine" / "hailo10h_stub.c"
+    if stub.is_file():
+        paths.append(stub)
+    par_shim = ROOT / "aesir_engine" / "thread_par.c"
+    if par_shim.is_file():
+        paths.append(par_shim)
     if not (ROOT / "aesir_engine/main.mojo").is_file():
         raise ValueError("Missing aesir_engine/main.mojo; use a complete checkout.")
     value = hashlib.sha256()
@@ -71,6 +103,77 @@ def validate_build():
         raise ValueError(f"Local build unavailable: {error}. {REBUILD}") from error
 
 
+def prepare_hailo_bridge(temp):
+    """Stages libaesir_hailo10h.so for the launcher link and returns its path.
+
+    The canonical binary references the aesir_hailo10h_* C ABI. A real
+    bridge built by scripts/build_hailo10h.sh (work/libaesir_hailo10h.so,
+    or $AESIR_HAILO_LIB_DIR) is preferred. On machines without HailoRT
+    the fail-closed stub (aesir_engine/hailo10h_stub.c) is compiled
+    instead, so the launcher build succeeds and Hailo commands report
+    the backend as unavailable at runtime rather than failing to link.
+    """
+    candidates = []
+    env_dir = os.environ.get("AESIR_HAILO_LIB_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "libaesir_hailo10h.so")
+    candidates.append(ROOT / "work" / "libaesir_hailo10h.so")
+    staged = Path(temp) / "libaesir_hailo10h.so"
+    for candidate in candidates:
+        if candidate.is_file():
+            shutil.copyfile(candidate, staged)
+            return staged
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if not compiler:
+        raise ValueError(
+            "Hailo bridge unavailable and no C compiler found to build "
+            "the fail-closed stub; previous build preserved."
+        )
+    status = subprocess.run(
+        [compiler, "-std=c11", "-fPIC", "-shared",
+         str(ROOT / "aesir_engine" / "hailo10h_stub.c"), "-o", str(staged)]
+    ).returncode
+    if status:
+        raise ValueError("Hailo bridge stub build failed; previous build preserved.")
+    return staged
+
+
+def prepare_par_bridge(temp):
+    """Stages libaesir_par.so (the pthread parallel-for shim) for the link.
+
+    A prebuilt library (work/libaesir_par.so, or $AESIR_PAR_LIB_DIR) is
+    preferred; otherwise aesir_engine/thread_par.c is compiled with the
+    host C compiler, mirroring prepare_hailo_bridge. The engine's CPU
+    GEMM paths degrade to serial execution if the shim misbehaves at
+    runtime, but the canonical binary links against it, so a build
+    without any way to produce it fails here rather than at link time.
+    """
+    candidates = []
+    env_dir = os.environ.get("AESIR_PAR_LIB_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "libaesir_par.so")
+    candidates.append(ROOT / "work" / "libaesir_par.so")
+    staged = Path(temp) / "libaesir_par.so"
+    for candidate in candidates:
+        if candidate.is_file():
+            shutil.copyfile(candidate, staged)
+            return staged
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if not compiler:
+        raise ValueError(
+            "Parallel-for shim unavailable and no C compiler found to "
+            "build it; previous build preserved."
+        )
+    status = subprocess.run(
+        [compiler, "-std=c11", "-O2", "-fPIC", "-shared",
+         str(ROOT / "aesir_engine" / "thread_par.c"), "-o", str(staged),
+         "-lpthread"]
+    ).returncode
+    if status:
+        raise ValueError("Parallel-for shim build failed; previous build preserved.")
+    return staged
+
+
 def build(target):
     pixi = shutil.which("pixi")
     if not pixi:
@@ -87,9 +190,15 @@ def build(target):
         before = source_fingerprint()
         with tempfile.TemporaryDirectory(prefix="staging-", dir=BUILD) as temp:
             binary = Path(temp) / "aesir"
+            bridge = prepare_hailo_bridge(temp)
+            par_lib = prepare_par_bridge(temp)
             command = [pixi, "run", "--frozen", "--no-install", "--offline",
                        "--executable", "mojo", "build", "--target-accelerator",
-                       target, "aesir_engine/main.mojo", "-o", str(binary)]
+                       target, "-I", str(ROOT),
+                       "-Xlinker", f"-L{temp}", "-Xlinker", "-laesir_hailo10h",
+                       "-Xlinker", "-laesir_par",
+                       "-Xlinker", "-rpath", "-Xlinker", "$ORIGIN",
+                       "aesir_engine/main.mojo", "-o", str(binary)]
             process = subprocess.Popen(command, cwd=ROOT, start_new_session=True)
             try:
                 status = process.wait()
@@ -112,6 +221,8 @@ def build(target):
             # A crash between these replacements leaves a mismatched pair that
             # launch refuses. This is a local cache, not a durable model store.
             os.replace(binary, BUILD / "aesir")
+            os.replace(bridge, BUILD / "libaesir_hailo10h.so")
+            os.replace(par_lib, BUILD / "libaesir_par.so")
             os.replace(staged_manifest, BUILD / "manifest.json")
     print(f"Built and recorded local executable: {BUILD / 'aesir'}")
 
@@ -119,7 +230,7 @@ def build(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="Pass app options after --. Relative app paths resolve from this checkout.")
     parser.add_argument("--build", action="store_true", help="compile locally without installing or downloading")
-    parser.add_argument("--target", default="sm_89", help="explicit CUDA build target (default: sm_89)")
+    parser.add_argument("--target", default=default_target(), help="accelerator compile target: sm_<n> for NVIDIA CUDA or gfx<n> for AMD ROCm (default: host-detected, gfx1151 on AMD hosts, sm_89 on NVIDIA hosts)")
     parser.add_argument("--check", action="store_true", help="verify freshness and checksum without starting the app")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
@@ -128,8 +239,8 @@ def main():
         parser.error("--build cannot be combined with --check or app arguments")
     if options.check and args:
         parser.error("--check cannot be combined with app arguments")
-    if not options.target.startswith("sm_") or not options.target[3:].isdigit():
-        parser.error("--target must be an sm_ CUDA target such as sm_89")
+    if not valid_target(options.target):
+        parser.error("--target must name a backend target: sm_<n> for NVIDIA CUDA (e.g. sm_89) or gfx<n> for AMD ROCm (e.g. gfx1151)")
     try:
         if options.build:
             build(options.target)

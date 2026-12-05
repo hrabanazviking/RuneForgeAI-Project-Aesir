@@ -256,3 +256,34 @@ Unicode Llama 3 segmentation pattern, GPT-2 byte encoding, whole-segment lookup
 and ranked BPE. Plain input cannot inject control IDs. `append_header`,
 `append_message` and `decode(token, decoder)` own chat framing and streaming
 UTF-8. The Unicode 16 category table is generated at build time.
+
+## GGUF string preservation — 2026-10-19
+
+`GGUFSeer._read_string()` treats its field as length-prefixed UTF-8. It copies
+exactly the declared bytes through the validating Mojo String constructor,
+preserves embedded NUL characters in metadata/tensor names and raises on
+malformed UTF-8. This does not change file-path NUL rejection. SMIÐR's source
+inventory consumes parsed descriptors without invoking an inference backend;
+its parser coverage is distinct from hardware execution support. Evidence:
+`docs/HAILO10H_MOJO_SOURCE_INVENTORY.md` from the repository root.
+
+## Bounded half-word source read — 2026-10-19
+
+The internal GGUFSeer `_read_u16` checks an active mapping and an exact two-byte
+range before a little-endian load. SMIÐR's static constant reader consumes it
+without exporting the file pointer. Exhaustive source half/BF16 representation
+and boundary/closed-owner evidence:
+`docs/HAILO10H_MOJO_SOURCE_FLOAT_CONSTANTS.md`. This adds no model execution path.
+
+## Exact packed source axes — 2026-10-20
+
+`PackedGGUF.tensor_shape(name) raises -> List[Int]` returns an independent copy
+of the exact admitted one/two-dimensional GGUF source axes. The owned
+`tensor_shapes` index is populated during the existing directory parse. Rank-one
+`[N]` and rank-two `[N,1]` remain distinct; no transpose or inference from rows
+occurs. Lookup requires a matching current descriptor and raises on missing or
+inconsistent mutable index state. Returned values survive mutation and mapping
+closure. Existing PackedTensor fields/constructor and storage arithmetic remain
+compatible. This is descriptive source provenance, not immutable identity,
+physical layout, arbitrary-rank support or execution. Evidence:
+`docs/HAILO10H_MOJO_GGUF_SOURCE_SHAPES.md` from the repository root.

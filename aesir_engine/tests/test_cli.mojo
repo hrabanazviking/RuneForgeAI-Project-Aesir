@@ -1,7 +1,7 @@
 # tests/test_cli.mojo
 # Verification of implemented CLI parsing and honest unsupported boundaries.
 
-from cli.modelfile import parse_modelfile
+from cli.modelfile import parse_modelfile, parse_int, parse_float
 from cli.manifest import (
     RuneModelStore,
     ModelManifest,
@@ -11,7 +11,7 @@ from cli.manifest import (
 from cli.storage import DurableModelStore, deserialize_catalog, serialize_catalog
 from cli.model_reference import resolve_model_reference
 from cli.model_selector import render_model_selector, selected_model_reference
-from cli.model_preferences import DurableModelPreferences
+from cli.model_preferences import DurableModelPreferences, ModelPreferences
 from cli.commands import (
     collect_run_positionals,
     dispatch_command,
@@ -96,6 +96,23 @@ def _write_test_blob(path: String, content: String) raises:
         _ = external_call["close", Int32](fd)
         raise Error("unable to synchronize test-owned model blob source")
     _ = external_call["close", Int32](fd)
+
+
+def _tracked_config_path() raises -> String:
+    """Locates the tracked aesir.config.json without assuming the CWD.
+
+    The counted suite is documented to run from the repository root, but a
+    case must not fail merely because the runner's working directory is a
+    subdirectory of the tree. Ascends a bounded number of parents; from the
+    repository root this returns the bare tracked path unchanged.
+    """
+    var candidate = String("aesir.config.json")
+    for _ in range(12):
+        var probe = _test_cstring(candidate)
+        if external_call["access", Int32](probe.unsafe_ptr(), 0) == 0:
+            return candidate
+        candidate = "../" + candidate
+    raise Error("unable to locate tracked aesir.config.json from this directory")
 
 
 def test_modelfile_parser() raises:
@@ -462,6 +479,9 @@ def test_model_manifest_store() raises:
             "sha256:f7053e5cd10c37b04d2d6db8f17bc3ede0e4d6912adfc54994c2b38aadcc40b0"
         ) or orphan.size_bytes != 30:
             raise Error("garbage-collection fixture identity mismatch")
+        var lease = removed_restart.lease_model_blob(
+            "orphan:v1", orphan.digest, orphan.size_bytes
+        )
         removed_restart.remove_model("orphan:v1")
         var unexpected_path = test_root + "/blobs/sha256/unexpected"
         _write_test_blob(unexpected_path, "do-not-delete-anything-yet")
@@ -477,6 +497,12 @@ def test_model_manifest_store() raises:
         var unexpected_bytes = _test_cstring(unexpected_path)
         if external_call["unlink", Int32](unexpected_bytes.unsafe_ptr()) != 0:
             raise Error("unable to remove test-owned unexpected blob entry")
+        var protected = removed_restart.garbage_collect()
+        if (protected.scanned_blobs != 2 or protected.referenced_blobs != 1 or
+                protected.removed_blobs != 0 or protected.reclaimed_bytes != 0 or
+                external_call["access", Int32](rolled_back_blob.unsafe_ptr(), 0) != 0):
+            raise Error("garbage collection unlinked a leased resident blob")
+        lease.release()
         var stale_stage_path = (
             test_root + "/blobs/sha256/.ingest.999.1.tmp"
         )
@@ -825,10 +851,8 @@ def test_cli_command_dispatch() raises:
     var config_args = List[String]()
     config_args.append("config")
     config_args.append("--config")
-    config_args.append("aesir.config.json")
+    config_args.append(_tracked_config_path())
     dispatch_command(config_args, store)
-
-    assert_cli_command_unsupported("ps")
 
     var bad_catalog_args: List[String] = ["list", "--unknown"]
     var bad_catalog_rejected = False
@@ -890,8 +914,63 @@ def test_cli_command_dispatch() raises:
     if not pull_rejected:
         raise Error("pull without explicit artifact identity must fail")
     assert_cli_command_unsupported("push")
-    assert_cli_command_unsupported("stop")
     assert_cli_command_unsupported("swarm")
+    assert_cli_command_unsupported("restart")
+
+    # ps and stop are implemented service-lifecycle commands, not reserved
+    # surfaces. Against a store that was never created, ps succeeds by
+    # reporting that no live service owns the store (text and JSON forms),
+    # while the fail-closed boundaries hold: an unknown ps option and a
+    # bare stop are usage rejections, and stopping a model with no live
+    # owned service raises instead of reporting success.
+    var service_store = String(".aesir-test-service-store")
+    var ps_args = List[String]()
+    ps_args.append("ps")
+    ps_args.append("--model-store")
+    ps_args.append(service_store)
+    dispatch_command(ps_args)
+    var ps_json_args = List[String]()
+    ps_json_args.append("ps")
+    ps_json_args.append("--model-store")
+    ps_json_args.append(service_store)
+    ps_json_args.append("--format")
+    ps_json_args.append("json")
+    dispatch_command(ps_json_args)
+
+    var ps_bad_args: List[String] = ["ps", "--bogus"]
+    var ps_bad_rejected = False
+    try:
+        dispatch_command(ps_bad_args)
+    except error:
+        ps_bad_rejected = "Usage: aesir ps" in String(error)
+    if not ps_bad_rejected:
+        raise Error("ps accepted an unknown option")
+
+    var stop_bare_args: List[String] = ["stop"]
+    var stop_bare_rejected = False
+    try:
+        dispatch_command(stop_bare_args)
+    except error:
+        stop_bare_rejected = "Usage: aesir stop" in String(error)
+    if not stop_bare_rejected:
+        raise Error("stop without an exact model was not rejected")
+
+    var stop_unowned_args = List[String]()
+    stop_unowned_args.append("stop")
+    stop_unowned_args.append("demo-model")
+    stop_unowned_args.append("--model-store")
+    stop_unowned_args.append(service_store)
+    var stop_unowned_rejected = False
+    try:
+        dispatch_command(stop_unowned_args)
+    except error:
+        stop_unowned_rejected = (
+            "no live service owns this model store" in String(error)
+        )
+    if not stop_unowned_rejected:
+        raise Error(
+            "stop reported success for a service the store does not own"
+        )
 
     print("operational CLI command dispatchers & boundaries: PASS")
 
@@ -1000,11 +1079,12 @@ def test_cli_flag_options_parser() raises:
     if not options.raw_was_set or not options.insecure_was_set:
         raise Error("CLIOptions did not record explicit mode intent")
 
+    var tracked_config_path = _tracked_config_path()
     var explicit_args = List[String]()
     explicit_args.append("run")
     explicit_args.append("model.gguf")
     explicit_args.append("--config")
-    explicit_args.append("aesir.config.json")
+    explicit_args.append(tracked_config_path)
     explicit_args.append("--accel")
     explicit_args.append("cpu")
     explicit_args.append("hello")
@@ -1024,8 +1104,8 @@ def test_cli_flag_options_parser() raises:
     if positionals[1] != "hello" or positionals[3] != "aesir":
         raise Error("run positional prompt order mismatch")
 
-    var loaded = load_config_file("aesir.config.json")
-    if loaded.config_path != "aesir.config.json":
+    var loaded = load_config_file(tracked_config_path)
+    if loaded.config_path != tracked_config_path:
         raise Error("configuration loader did not record its source path")
     if loaded.acceleration_backend != "auto":
         raise Error("tracked configuration acceleration intent mismatch")
@@ -1232,5 +1312,213 @@ def test_model_store_in_use_protection() raises:
 
 def main() raises:
     test_modelfile_parser()
+    test_model_manifest_store()
     test_cli_flag_options_parser()
     test_model_store_in_use_protection()
+    test_cli_enum_flag_validation()
+    test_parse_int_strict()
+    test_parse_duration_seconds_strict()
+
+
+def _test_flag_args(flag: String, value: String) -> List[String]:
+    var args = List[String]()
+    args.append("run")
+    args.append("model.gguf")
+    args.append(flag)
+    args.append(value)
+    return args^
+
+
+def test_cli_enum_flag_validation() raises:
+    print("--- Testing CLIOptions enum flag value validation ---")
+
+    # --accel must be one of auto|cpu|cuda|metal|intel|amd|npu|max
+    var bad_accel_rejected = False
+    try:
+        _ = parse_cli_options(_test_flag_args("--accel", "tpu"))
+    except error:
+        bad_accel_rejected = True
+        var message = String(error)
+        if "auto" not in message or "cpu" not in message or "max" not in message:
+            raise Error("--accel rejection omitted the valid values")
+    if not bad_accel_rejected:
+        raise Error("CLIOptions accepted unsupported --accel value")
+    var accels = List[String]()
+    accels.append("auto")
+    accels.append("cpu")
+    accels.append("cuda")
+    accels.append("metal")
+    accels.append("intel")
+    accels.append("amd")
+    accels.append("npu")
+    accels.append("max")
+    for i in range(len(accels)):
+        var accepted = parse_cli_options(_test_flag_args("--accel", accels[i]))
+        if accepted.accel_backend != accels[i]:
+            raise Error("CLIOptions did not preserve valid --accel " + accels[i])
+
+    # toggle flags must each be one of auto|on|off
+    var toggles = List[String]()
+    toggles.append("--skaldbrodir")
+    toggles.append("--thinking")
+    toggles.append("--cia")
+    toggles.append("--wic")
+    toggles.append("--nsfi")
+    var vocab = List[String]()
+    vocab.append("auto")
+    vocab.append("on")
+    vocab.append("off")
+    for i in range(len(toggles)):
+        for j in range(len(vocab)):
+            _ = parse_cli_options(_test_flag_args(toggles[i], vocab[j]))
+        var bad_toggle_rejected = False
+        try:
+            _ = parse_cli_options(_test_flag_args(toggles[i], "sometimes"))
+        except error:
+            bad_toggle_rejected = True
+            if "auto" not in String(error) or "on" not in String(error) or "off" not in String(error):
+                raise Error(toggles[i] + " rejection omitted the valid values")
+        if not bad_toggle_rejected:
+            raise Error("CLIOptions accepted unsupported " + toggles[i] + " value")
+
+    print("CLIOptions enum flag value validation: PASS")
+
+
+def test_parse_int_strict() raises:
+    print("--- Testing strict parse_int semantics ---")
+
+    if parse_int("007") != 7:
+        raise Error("parse_int('007') != 7")
+    if parse_int("-42") != -42:
+        raise Error("parse_int('-42') != -42")
+    if parse_int("0") != 0:
+        raise Error("parse_int('0') != 0")
+    if parse_int("  42  ") != 42:
+        raise Error("parse_int with surrounding whitespace mismatch")
+    if parse_int("9223372036854775807") != 9223372036854775807:
+        raise Error("parse_int failed at Int max boundary")
+
+    var bad_ints = List[String]()
+    bad_ints.append("12abc")
+    bad_ints.append("abc")
+    bad_ints.append("")
+    bad_ints.append("-")
+    bad_ints.append("   ")
+    bad_ints.append("3.14")
+    bad_ints.append("0x10")
+    for i in range(len(bad_ints)):
+        var rejected = False
+        try:
+            _ = parse_int(bad_ints[i])
+        except:
+            rejected = True
+        if not rejected:
+            raise Error("parse_int accepted invalid input '" + bad_ints[i] + "'")
+
+    var overflow_rejected = False
+    try:
+        _ = parse_int("999999999999999999999999999999")
+    except:
+        overflow_rejected = True
+    if not overflow_rejected:
+        raise Error("parse_int accepted a 30-digit overflow")
+
+    var boundary_rejected = False
+    try:
+        _ = parse_int("9223372036854775808")
+    except:
+        boundary_rejected = True
+    if not boundary_rejected:
+        raise Error("parse_int accepted Int max + 1")
+
+    # parse_float must keep working on well-formed input
+    if parse_float("1.5") != 1.5:
+        raise Error("parse_float('1.5') mismatch")
+    if parse_float("-2.25") != -2.25:
+        raise Error("parse_float('-2.25') mismatch")
+    if parse_float("42") != 42.0:
+        raise Error("parse_float('42') mismatch")
+
+    print("strict parse_int semantics: PASS")
+
+
+def test_parse_duration_seconds_strict() raises:
+    print("--- Testing strict parse_duration_seconds semantics ---")
+
+    # a bare number is seconds
+    if parse_duration_seconds("30") != 30:
+        raise Error("parse_duration_seconds('30') != 30s")
+    if parse_duration_seconds("0s") != 0:
+        raise Error("parse_duration_seconds('0s') != 0")
+    if parse_duration_seconds("5m") != 300:
+        raise Error("parse_duration_seconds('5m') != 300")
+    if parse_duration_seconds("1h") != 3600:
+        raise Error("parse_duration_seconds('1h') != 3600")
+    if parse_duration_seconds("10m") != 600:
+        raise Error("parse_duration_seconds('10m') != 600")
+
+    var bad_durations = List[String]()
+    bad_durations.append("m")
+    bad_durations.append("s")
+    bad_durations.append("h")
+    bad_durations.append("1m30")
+    bad_durations.append("5x")
+    bad_durations.append("-5s")
+    bad_durations.append("-5")
+    bad_durations.append("")
+    for i in range(len(bad_durations)):
+        var rejected = False
+        try:
+            _ = parse_duration_seconds(bad_durations[i])
+        except:
+            rejected = True
+        if not rejected:
+            raise Error(
+                "parse_duration_seconds accepted invalid input '"
+                + bad_durations[i]
+                + "'"
+            )
+
+    print("strict parse_duration_seconds semantics: PASS")
+
+
+def test_model_reference_traversal_fail_closed() raises:
+    # A catalog name can never smuggle ".." through preference resolution.
+    var preferences = ModelPreferences()
+    var hostile = List[String]()
+    hostile.append("..")
+    hostile.append("..:latest")
+    hostile.append("../../etc/passwd")
+    hostile.append("models/../../evil")
+    hostile.append("..\\windows")
+    hostile.append("a/b")
+    for reference in hostile:
+        var rejected = False
+        try:
+            _ = preferences.resolve(reference)
+        except:
+            rejected = True
+        if not rejected:
+            raise Error(
+                "preference resolution accepted a traversal reference: " + reference
+            )
+
+    # Path-shaped references are the local user's explicit path: they are
+    # returned intact and never enter catalog resolution.
+    var explicit = resolve_model_reference("models/../definitely-missing-xyz.gguf")
+    if explicit.from_catalog or explicit.path != "models/../definitely-missing-xyz.gguf":
+        raise Error("explicit GGUF path was mistaken for a catalog name")
+    var parent = resolve_model_reference("..")
+    if parent.from_catalog or parent.path != "..":
+        raise Error("'..' was mistaken for a catalog name")
+
+    # A plain unknown name fails closed instead of escaping anywhere.
+    var unknown_rejected = False
+    try:
+        _ = resolve_model_reference("no-such-model", "/tmp/aesir-no-such-store-xyz")
+    except:
+        unknown_rejected = True
+    if not unknown_rejected:
+        raise Error("unknown catalog name did not fail closed")
+
+    print("model reference traversal fail-closed: PASS")

@@ -7,9 +7,14 @@ from cli.sampling import with_sampling_option, sampling_option_name, sampling_de
 from cli.native_settings import resolve_native_settings, native_settings_json, load_native_config, native_config_sampling
 from cli.interrupts import ChatInterrupts, consume_interrupts, read_interruptible_line
 from cli.tui import AesirTUIDashboard
-from cli.model_reference import resolve_model_reference
-from cli.model_selector import choose_installed_model
-from cli.storage import digest_open_fd
+from cli.model_reference import resolve_model_reference, lease_resolved_model
+from cli.model_selector import choose_model
+from cli.terminal_view import terminal_columns
+from cli.chat_history import chat_command_help, render_history_command, render_turn_command
+from cli.chat_compose import read_chat_compose
+from cli.chat_editor import read_chat_editor
+from cli.chat_transcript_viewer import read_chat_transcript
+from cli.storage import digest_open_fd, lease_direct_model_path
 from core.inference_memory import gemma4_profile_memory_plan, llama3_memory_plan
 from cli.conversation import (
     ConversationState,
@@ -484,7 +489,16 @@ def _dispatch_cuda_chat(
     var interrupts = ChatInterrupts()
     var interrupt_fd = interrupts.fd
     if model_reference == "":
-        model_reference = choose_installed_model(model_store, interrupt_fd)
+        try:
+            model_reference = choose_model(model_store, interrupt_fd)
+        except error:
+            if String(error) == "Model selection cancelled":
+                # Cancellation loads no model, so the command has not done
+                # what it was asked to do: report it and fail closed with a
+                # non-zero exit instead of returning success.
+                print("Model selection cancelled; no model loaded.")
+                raise error
+            raise error
     startup.current_model = model_reference
     var requested_context = context_length if "--context" in seen else 0
     var requested_max_tokens = max_tokens if "--max-tokens" in seen else 0
@@ -509,6 +523,7 @@ def _dispatch_cuda_chat(
     var selection_profile = profile
     while True:
         var resolved = resolve_model_reference(model_reference, model_store)
+        var blob_lease = lease_resolved_model(resolved, model_store)
         var effective = resolve_native_settings(resolved.modelfile_content,
             sampling, seen, requested_context, requested_max_tokens, system, config_sampling)
         var selection = choose_native_cuda_plan(
@@ -547,6 +562,7 @@ def _dispatch_cuda_chat(
                 effective.sampling, interrupt_fd, timeout_ms, tui, resolved.digest,
                 resolved.requested, model_store, autosave_dir, autosave_retain,
             )
+        blob_lease.release()
         if switch.target == "":
             break
         transcript.emit("\n[previous model unloaded; switching to " + switch.target + "]\n")
@@ -606,9 +622,29 @@ def run_gemma_chat(
             print("You> ", end="")
             _ = external_call["fflush", Int32](Int(0))
             var prompt = read_chat_line(interrupt_fd)
-            if prompt == "" or prompt == "/bye":
+            var composed_prompt = False
+            if prompt == "/compose":
+                var composed = read_chat_compose(interrupt_fd)
+                if composed.eof:
+                    break
+                if not composed.submitted:
+                    continue
+                prompt = composed.text
+                composed_prompt = True
+            elif prompt == "/edit":
+                var edited = read_chat_editor(interrupt_fd)
+                if edited.eof:
+                    break
+                if not edited.submitted:
+                    continue
+                prompt = edited.text
+                composed_prompt = True
+            elif prompt == "/transcript":
+                _ = read_chat_transcript(conversation, interrupt_fd)
+                continue
+            if (prompt == "" or prompt == "/bye") and not composed_prompt:
                 break
-            if prompt.startswith("/"):
+            if prompt.startswith("/") and not composed_prompt:
                 var state_changed = False
                 var model_switch_command = prompt.startswith("/model")
                 try:
@@ -679,6 +715,7 @@ def run_gemma_chat(
 
 
 def cuda_single_shot(path: String, prompt: String, max_tokens: Int) raises:
+    var blob_lease = lease_direct_model_path(path)
     var transcript = ChatTranscript("")
     var selection = choose_native_cuda_plan(path)
     var plan = selection.plan.copy()
@@ -691,6 +728,7 @@ def cuda_single_shot(path: String, prompt: String, max_tokens: Int) raises:
         var session = Gemma4CUDASession(path, plan.context_length, device_index)
         var attempt = ChatTurnAttempt()
         _ = cuda_chat_turn(session, prompt, "", max_tokens, 1, transcript, attempt)
+    _ = blob_lease
 
 
 def cuda_chat_turn(mut session: Llama3CUDASession, prompt: String, system: String, max_tokens: Int, number: Int, transcript: ChatTranscript, mut attempt: ChatTurnAttempt) raises -> ChatTurnResult:
@@ -811,9 +849,29 @@ def run_llama_chat(
             print("You> ", end="")
             _ = external_call["fflush", Int32](Int(0))
             var prompt = read_chat_line(interrupt_fd)
-            if prompt == "" or prompt == "/bye":
+            var composed_prompt = False
+            if prompt == "/compose":
+                var composed = read_chat_compose(interrupt_fd)
+                if composed.eof:
+                    break
+                if not composed.submitted:
+                    continue
+                prompt = composed.text
+                composed_prompt = True
+            elif prompt == "/edit":
+                var edited = read_chat_editor(interrupt_fd)
+                if edited.eof:
+                    break
+                if not edited.submitted:
+                    continue
+                prompt = edited.text
+                composed_prompt = True
+            elif prompt == "/transcript":
+                _ = read_chat_transcript(conversation, interrupt_fd)
+                continue
+            if (prompt == "" or prompt == "/bye") and not composed_prompt:
                 break
-            if prompt.startswith("/"):
+            if prompt.startswith("/") and not composed_prompt:
                 var state_changed = False
                 var model_switch_command = prompt.startswith("/model")
                 try:
@@ -900,13 +958,17 @@ def chat_control(mut session: Gemma4CUDASession, command: String, transcript: Ch
     var state_changed = False
     if command == "/show":
         transcript.emit("\n[context_used=" + String(session.position) + "; context_limit=" + String(session.context_length) + "; turns=" + String(len(conversation.turns)) + "; timeout_ms=" + String(session.control.timeout_ms) + "; reset_required=" + String(session.reset_required) + "; sampling=" + session.sampler.config.description() + "]\n")
+    elif command == "/history" or command.startswith("/history "):
+        transcript.emit(render_history_command(command, conversation, terminal_columns()))
+    elif command == "/turn" or command.startswith("/turn "):
+        transcript.emit(render_turn_command(command, conversation, terminal_columns()))
     elif command == "/clear" or command == "/new":
         session.reset()
         conversation.clear()
         state_changed = True
         transcript.emit("\n[conversation cleared; context/history/seed sequence reset; model remains loaded]\n")
     elif command == "/help":
-        transcript.emit("\n/help /show /clear /new /bye; /model <name-or-alias>; /save <new-file> /load <file> /export <new-markdown>; /set <temperature|top-k|top-p|min-p|repeat-penalty|seed|timeout-ms> <value>. Repetition window is fixed at session creation.\n")
+        transcript.emit(chat_command_help(terminal_columns()))
     elif command.startswith("/save"):
         var path = _chat_command_path(command, "/save")
         conversation.model_identity = digest_open_fd(session.model.source.fd)
@@ -954,13 +1016,17 @@ def chat_control(mut session: Llama3CUDASession, command: String, transcript: Ch
     var state_changed = False
     if command == "/show":
         transcript.emit("\n[context_used=" + String(session.position) + "; context_limit=" + String(session.context_length) + "; turns=" + String(len(conversation.turns)) + "; timeout_ms=" + String(session.control.timeout_ms) + "; reset_required=" + String(session.reset_required) + "; sampling=" + session.sampler.config.description() + "]\n")
+    elif command == "/history" or command.startswith("/history "):
+        transcript.emit(render_history_command(command, conversation, terminal_columns()))
+    elif command == "/turn" or command.startswith("/turn "):
+        transcript.emit(render_turn_command(command, conversation, terminal_columns()))
     elif command == "/clear" or command == "/new":
         session.reset()
         conversation.clear()
         state_changed = True
         transcript.emit("\n[conversation cleared; context/history/seed sequence reset; model remains loaded]\n")
     elif command == "/help":
-        transcript.emit("\n/help /show /clear /new /bye; /model <name-or-alias>; /save <new-file> /load <file> /export <new-markdown>; /set <temperature|top-k|top-p|min-p|repeat-penalty|seed|timeout-ms> <value>. Repetition window is fixed at session creation.\n")
+        transcript.emit(chat_command_help(terminal_columns()))
     elif command.startswith("/save"):
         var path = _chat_command_path(command, "/save")
         conversation.model_identity = digest_open_fd(session.model.source.fd)

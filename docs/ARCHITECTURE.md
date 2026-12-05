@@ -1,3 +1,13 @@
+## Explicit Hailo decoder graph policy — 2026-10-20
+
+The source compiler separates typed mathematical parameters, tagged source
+storage and owned explicit layer/output policy. The generic builder conditionally
+emits rotary operations; cache planning uses the same validated policy for real
+direct/rotary writers and checked dependency/lifetime ownership. Existing GGUF
+wrappers preserve their historical recipe/output schema. Evidence and boundaries:
+[decoder policy](HAILO10H_MOJO_DECODER_GRAPH_POLICY.md). Actual ordinary semantic
+adaptation and numerical Hailo code/configuration/execution remain open.
+
 # Project Aesir: Target Architecture and Implemented Shapes
 
 ## Bifröst second-brain boundary — 2026-10-01
@@ -60,10 +70,19 @@ status, deadlines, reset/cancel invariants and all device execution.
 sockets and descriptor lifetime. Neither transport file imports a model kernel.
 The legacy `BifrostGate`/compatibility formatters are not the live service.
 
+S22 adds a separate lifecycle boundary: `cli/service_lifecycle.mojo` owns the
+single foreground service's private process record, lifetime lock and
+pidfd-verified stop; it never owns CUDA state or catalog mutation.
+`cli/model_reference.mojo` routes resolved catalog/direct paths into
+`cli/storage.mojo` inode leases. Storage alone decides whether GC may unlink
+an unreferenced blob. Service, chat and single-shot orchestration hold leases
+for exactly their native CUDA use; HTTP adapters do not manage process IDs.
+
 Both CUDA profiles have passed authenticated stateless HTTP generation,
 malformed-input/slow-client rejection, deadline recovery and active shutdown.
-This proves the limited [native service](NATIVE_SERVICE.md), not the distributed,
-streaming, OpenAI/Ollama or multi-device aspirations retained below.
+The later S18–S22 slices add bounded streaming, OpenAI/Ollama adapters and
+foreground lifecycle to this [native service](NATIVE_SERVICE.md); they do not
+establish distributed or multi-device operation.
 
 
 > **Status boundary — 2026-08-30:** This document mixes implemented shapes and
@@ -230,14 +249,14 @@ graph TD
   - **`gemm_f16_cuda`:** Real resource-explicit CUDA F16 GEMM gateway. It requires a reusable selected-device `CUDAF16GemmExecutor`; it never discovers hardware, invents budgets, or falls back to host compute.
   - **`rmsnorm_gpu` and `gemm_f16_gpu`:** The older realm-only gateways remain fail-closed for every realm because they carry no selected resource owner. CUDA discovery never authorizes a CPU fallback under a GPU label.
 
-### 6.1. `core/cuda_gate.mojo`, `metal_gate.mojo`, `intel_gate.mojo`, `amd_gate.mojo`, `npu_gate.mojo` — Hardware Runtime Gate Probes
+### 6.1. `core/cuda_gate.mojo`, `metal_gate.mojo`, `intel_gate.mojo`, `amd_gate.mojo` — Hardware Runtime Gate Probes
 - **Role:** Backend-specific GPU/NPU runtime discovery, driver availability probes, and hardware-specific kernel launchers.
 - **Implementation:**
   - `CUDAGate` (`cuda_gate.mojo`): NVIDIA CUDA runtime probe with `is_cuda_available()`, dynamic `libcuda.so` / `nvcuda.dll` presence detection, and fail-closed error boundaries for missing CUDA drivers.
   - `MetalGate` (`metal_gate.mojo`): Apple Metal runtime probe with `is_metal_available()`, macOS Metal framework detection, and fail-closed boundaries for non-Apple platforms.
   - `IntelGate` (`intel_gate.mojo`): Intel OneAPI Level Zero runtime probe with `is_intel_available()`, `libze_loader.so` presence detection, and fail-closed boundaries for missing Intel GPU drivers.
   - `AMDGate` (`amd_gate.mojo`): AMD ROCm HIP runtime probe with `is_amd_available()`, `libamdhip64.so` presence detection, and fail-closed boundaries for missing AMD GPU drivers.
-  - `NPUGate` (`npu_gate.mojo`): Edge NPU runtime probe with backend-specific library detection (`libhailort.so`, `libQnnHtp.so`, etc.) and fail-closed boundaries for unavailable NPU hardware.
+- **NPU probing retired (H011, 2026-10-10):** the former `NPUGate` (`npu_gate.mojo`) dlopen-based Edge NPU runtime probe was removed per architectural law L1. Its former responsibilities are a documented absence until HAILBRU's real driver lands (H061+); see `docs/phase_a/NPU_GATE_RETIREMENT.md`. `gemm_f16_npu()` keeps its public signature, validates shapes, and raises the stable "not implemented" error; `MimirWell.probe_npu_realms()` clears the backend list.
 - **Boundary:** All gate files are in `core/` (Core — Hardware Discovery Domain). They have zero imports from `server/`, `cli/`, or `loader/`.
 
 ### 7. `core/inference.mojo` — The Loom of Fate (`TransformerBlock`, `forward_pass` & `generation_stop_reason`)

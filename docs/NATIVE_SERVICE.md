@@ -68,6 +68,35 @@ messages or remote listening. See the
 [versioned API support matrix](API_SUPPORT_MATRIX_V1.md) for the exact route and
 field subset, including the OpenAI-style routes available in both modes.
 
+`/api/tags` and `/v1/models` read a fresh validated catalog snapshot per
+request, so separate CLI create/remove operations become visible without a
+service restart. They list registered weight metadata, not models proven ready
+for inference. `/api/show` reads the same current catalog: nonresident entries
+show `aesir.loaded:false` and omit allocated context facts. `/api/ps` remains
+the one resident model, even if its catalog name is removed while it is loaded.
+A corrupt/unreadable catalog yields HTTP 503 on metadata routes without
+poisoning the resident session. `/api/version` identifies the Aesir adapter,
+not an Ollama installation or release.
+
+The foreground service registers one live resident model per model store after
+its listener and CUDA session are ready. `aesir ps --model-store .aesir/models`
+shows that verified process, or `--format json` emits a schema-v1 `services[]`
+snapshot. `aesir stop <exact-model> --model-store .aesir/models` requests
+cooperative SIGTERM for that same live owner. A stale record, mismatched model,
+or unavailable Linux pidfd fails closed; it never falls back to a raw PID
+signal. Stop may wait for a running kernel to return before the service exits.
+The record is local to the Linux user/runtime and contains no API key.
+Different services need different model stores; there is no hot model swap or
+daemon management in this slice.
+
+Registered blobs and direct model paths hold a shared inode lease while native
+CUDA service, chat, or single-shot inference uses them. `aesir gc` skips an
+otherwise unreferenced leased blob, then may reclaim it after the owner exits.
+Removing a catalog name does not
+unload its resident weights; the loaded session remains visible in `/api/ps`
+until stopped. The application does not claim safety against another program
+rewriting or deleting model files outside its catalog/GC transaction.
+
 ## Start and call
 
 ### Sampling defaults and request overrides
@@ -161,8 +190,13 @@ than exposing its value in the process argument list:
 
 Both tested models returned `Four`, one generated token, `finish_reason: eos`,
 `backend: cuda` and `cpu_offload: 0`. Prompt/context counts depend on the model's
-native framing. Authentication is also required for `GET /health`, which reports
-the actually loaded profile, context and backend. Unknown routes return 404.
+native framing. Authentication is also required for `GET /health`, which retains
+its legacy loaded-service `status:ready` field for existing clients. New clients
+should use `GET /health/live` for process request-loop liveness and
+`GET /health/ready` for the loaded model's readiness. Both use schema version 1;
+readiness is 200 with `ready:true` for a healthy resident session, or 503 with
+`ready:false` when that session is not ready. Neither route equates catalog
+membership with runnable inference. Unknown routes return 404.
 
 `GET /health` is a session-readiness signal, not a process-liveness probe. The
 startup log confirms that model initialization reached the listener loop; the
@@ -195,7 +229,10 @@ GPU memory. Calls are serialized through `ControlledTextSession`; transport
 does not own tensors or execute kernels.
 
 Successful JSON responses contain `text`, `finish_reason`, `prompt_tokens`,
-`generated_tokens`, `context_used`, `backend` and `cpu_offload`. A generation
+`generated_tokens`, `context_used`, `backend`, `cpu_offload`, resident model
+identity, and observed `timings_ms.prefill`/`timings_ms.decode` service-phase
+durations. Streaming final records carry the same identity and phase timing;
+these wall timers include service work, not just GPU kernels. A generation
 deadline may return a partial answer with `finish_reason: timeout`; a deadline
 during prefill returns HTTP 504 without an answer. The next valid request resets
 state before use. Invalid JSON/control values return 400; model/context admission

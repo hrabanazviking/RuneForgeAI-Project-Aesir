@@ -856,8 +856,1064 @@ Every row is initially queued unless the execution record says otherwise.
   reset and deterministic outputs, not secure GPU memory erasure or hostile
   multi-tenant isolation. No public listener, batching or worker pool is claimed.
 
-### S21–S48
+### S21 — Live service metadata and model readiness
+
+- Status: done for the bounded S21 contract; full-suite and broader-platform
+  gates remain explicitly open.
+- Contract: authenticated native `/health/live` reports process liveness and
+  `/health/ready` reports resident model readiness using versioned, separate
+  JSON shapes (HTTP 200 ready, 503 not ready). Legacy `/health` keeps its
+  existing response for clients. Ollama `/api/tags` and `/api/show`, and OpenAI
+  `/v1/models`, read the current durable catalog per request rather than a
+  startup snapshot. `/api/ps` reports the actual resident model even if its
+  catalog entry changes. `/api/version` remains an adapter version, not an
+  upstream Ollama release claim.
+- Implementation: catalog persistence remains in `cli/storage.mojo`; pure
+  status formatting lives in `server/service_status.mojo`; adapter schemas
+  remain in `server/ollama.mojo` and `server/openai.mojo`; the local service
+  orchestrates catalog reads, authentication, and 404/503 mapping in
+  `cli/native_serve.mojo`. A nonresident catalog entry can be shown without
+  inventing allocated context or claiming it is loaded. Catalog listing alone
+  is not proof that arbitrary registered weights can run.
+- Evidence: `sm_89` native service build succeeded. On the installed Gemma 4
+  E2B/RTX 4070 WSL host, `scripts/test_service_metadata_live.py` passed in
+  native and Ollama modes: live add/remove, nonresident show, resident `/api/ps`,
+  authenticated status, catalog-corruption 503 with service still live, and
+  version responses. The independent v1 HTTP corpus passed 31 fixtures in
+  both modes, including the two new status routes. Direct
+  `aesir_engine/tests/test_local_protocol.mojo` passed. Python compilation and
+  `git diff --check` passed.
+- Limits: the full 207-case Mojo suite did not complete: after earlier cases
+  passed, it stopped making progress in the unrelated
+  `gemm_f16_gpgpu_vector` compute case and was interrupted after about 12
+  minutes; no full-suite pass or final count is claimed. The documentation
+  checker reports 66 pre-existing issues in unrelated files from the later
+  MÍMISBRUNNR campaign, so a clean documentation gate is not claimed. The
+  HTTP 503 readiness body is unit-tested; a physically unhealthy resident
+  model was not induced because service failure normally ends the process.
+  Physical evidence is one local GPU/model/WSL host, not official SDK parity
+  or public-network deployment safety. The S06 cold-host/desktop witness
+  remains a separate open gate.
+
+### S22 — Foreground residency and safe stop ownership
+
+- Status: done for the bounded Linux/WSL foreground-service contract; broader
+  platform and crash-campaign gates remain open.
+- Contract: a successfully loaded/bound service owns one model store until it
+  exits. `ps` reports only a verified live owner; `stop <exact-model>` refuses
+  mismatched and stale records and signals the pinned process through pidfd,
+  never through a raw recycled PID. Registered and direct-path native CUDA
+  service, chat and single-shot weights hold a shared inode lease; `gc` skips
+  an unreferenced leased blob and reclaims it after unload. Catalog removal
+  does not silently unload a resident session.
+- Implementation: `cli/service_lifecycle.mojo` owns a private Linux runtime
+  record keyed by opened store inode, its exclusive lifetime lock, boot/start
+  identity checks and pidfd stop. `cli/native_serve.mojo` publishes ownership
+  only after CUDA load and listener bind. `cli/model_reference.mojo` routes
+  catalog/direct references to the right lease; `cli/cuda_chat.mojo` holds it
+  across chat and single-shot inference. `cli/storage.mojo` owns blob leases
+  and GC's nonblocking exclusive inode check; CLI `ps`/`stop` are explicit
+  foreground operations, not daemon or arbitrary process control.
+- Evidence: the final `sm_89` service build and direct durable-store test
+  passed. The opt-in `scripts/test_service_lifecycle_live.py` passed native,
+  Ollama and direct-path modes using installed Gemma 4 E2B/RTX 4070 WSL
+  weights in test-owned hardlinked catalogs: correct live `ps`, wrong-model
+  refusal, GC retention after catalog removal, cooperative stop/unload,
+  post-exit reclamation and stale-PID refusal while an unrelated process
+  remained alive. The final binary passed all 31 v1 HTTP fixtures, focused
+  protocol and durable-store tests, one physical catalog-backed chat turn and
+  one physical single-shot CUDA answer. Python compilation and diff checks
+  passed. The documentation checker still reports the same 66 pre-existing
+  unrelated repository issues; a clean doc gate is not claimed.
+- Limits: one foreground service per store, no hot swap or multiple resident
+  models; `ps` is a momentary observation, not a durable job manager. Stop is
+  cooperative and may await a kernel return. The runtime record is Linux
+  owner-only because DrvFS model stores can report permissive file modes.
+  Absent pidfd support fails closed. This does not prevent another program
+  outside Aesir from deleting/replacing files. The full counted Mojo suite
+  previously stalled in `gemm_f16_gpgpu_vector`; no full-suite pass is claimed.
+  The S06 cold-host/desktop witness remains open.
+
+### S23 — Strict Boolean JSON structured output
+
+- Status: implemented and verified on the installed Gemma 4 E2B CUDA model.
+  The Llama/Qwen session path compiled but has no installed-weight witness in
+  this run. This slice is a deliberately narrow JSON grammar, not general GBNF
+  or object/array JSON Schema support.
+- Contract: OpenAI chat/completion requests in either service mode may pass
+  `response_format` with `type:"json_schema"`, a bounded nonempty `name`,
+  `strict:true`, and exactly `schema:{"type":"boolean"}`. No other schema
+  keywords or nested fields are accepted. Streaming and non-greedy sampling
+  are refused at request parsing. The core validates exact tokenizer round
+  trips for `true` and `false`, greedily selects only canonical continuation
+  tokens on the CUDA logits, and closes the turn immediately after one complete
+  literal with the normal `stop` finish reason. The service refuses a successful
+  structured response unless the final text and finish state prove completion.
+  Too-small token/context budgets
+  fail before generation. Native `/v1/generate`, Ollama `/api/*`, arbitrary
+  GBNF, objects, arrays, numbers and string schemas are not supported here.
+- Evidence: fresh `mojo build main.mojo --target-accelerator sm_89` succeeded.
+  Focused `test_gbnf_grammar.mojo` and `test_local_protocol.mojo` passed.
+  `scripts/test_boolean_json_live.py` used temporary hardlinked catalogs in
+  both native and Ollama service modes on the installed Gemma E2B/RTX 4070 WSL
+  model: an independent Python JSON parser accepted chat and completion
+  Boolean outputs, `finish_reason` was `stop` before the
+  16-token ceiling, and malformed/unsupported schemas, streaming and sampled
+  requests returned 400 without entering generation. A subsequent ordinary
+  response passed, proving per-request grammar state was cleared. The same final binary
+  passed all 31 independent v1 HTTP fixtures. No model download or operator
+  catalog mutation was required.
+- Limits: only the canonical tokenizer encodings for two literals are searched;
+  this is not a general token-text grammar engine. Constrained mode chooses
+  maximum logits among allowed continuations and ignores top-p/top-k because
+  sampling is greedy; interruption/deadline can still fail a request before a
+  complete JSON result. Physical Llama 3/Qwen 3 and cold-host checks remain
+  open. The full counted Mojo suite and clean documentation gate were not run
+  as S23 completion evidence; prior full-suite stall and pre-existing doc drift
+  remain recorded under S22.
+
+### S24 — Gemma 4 single-function tool-call protocol
+
+- Status: done for the installed Gemma 4 E2B CUDA template; verified commit
+  `2c4a985570d4d32231654c2869ad9ff2584353c4` was pushed to `origin/main`
+  and the remote revision matched. No tool is executed by Aesir.
+- Contract: the OpenAI chat route in either native or Ollama service mode
+  admits one zero-argument function declaration and optional `tool_choice:auto`
+  only. The installed Gemma 4 E2B GGUF `tokenizer.chat_template` was inspected
+  directly; its `<|tool>`, `<|tool_call>` and `<tool_call|>` control syntax
+  frames the declaration and emitted call without inventing a prompt format.
+  A complete `<|tool_call>call:name{}<tool_call|>` model response is parsed
+  against the declared name and serialized as one OpenAI `tool_calls` choice
+  with a server-generated ID, empty JSON arguments and `tool_calls` finish
+  reason. Ordinary model text stays ordinary assistant content. Streaming,
+  tool-result continuation, nonempty arguments, multiple functions, general
+  OpenAI tool parity and automatic execution remain unsupported. Llama 3
+  session configuration refuses nonempty tool declarations.
+- Evidence: fresh `mojo build main.mojo --target-accelerator sm_89` and
+  `mojo build tests/run_all.mojo` passed.
+  `test_local_protocol.mojo` covers admission, malformed call blocks, response
+  identity and unsupported combinations; `test_new_paradigms_suite.mojo`
+  preserves the existing generic JSON tool helper. The independent Python
+  `scripts/test_gemma_tool_call_live.py` used a test-owned hardlinked catalog
+  and the installed Gemma 4 E2B/RTX 4070 WSL model. Native and Ollama mode
+  each returned real calls with distinct parsed IDs and `{}` arguments;
+  unsupported requests returned 400 and wrong-model identity 404 without
+  reaching generation, and ordinary text worked
+  with and without a tool declaration. The same binary passed all 31 authored
+  v1 API HTTP fixtures. The S23 live Boolean JSON regression passed in both
+  service modes, and the focused grammar suite passed. No model was downloaded
+  or operator catalog changed.
+- Limits: no installed Llama/Qwen tool-template witness, external SDK/tool
+  executor, or response-to-tool-result continuation. The independent client
+  round trip is response parsing of emitted call ID/text/arguments, not an
+  execution cycle. Cold-host launch gate S06 remains separate. The repository
+  documentation checker still reports 66 pre-existing consistency issues and
+  tracked-artifact warnings; it is not claimed clean. A bounded full counted
+  Mojo-suite attempt reached the known `compute.gemm_f16_gpgpu_vector` stall
+  after its earlier cases passed, then ended nonzero without a suite summary;
+  no full-suite pass is claimed. The error-hygiene scan also reports one
+  pre-existing violation in untouched `test_chat_template_hardening.mojo`.
+
+### S25 — Reproducible native runtime benchmark
+
+- Parent status: partial/blocked at the warm/cold-load gate. S25a is pushed at
+  `0e90096d0747dfcab126ffbb810882b6a55473db`; S25b retains and validates
+  the physical baseline below. No benchmark is a general speed or cold-host
+  claim. A controlled cold/warm host-cache and driver-state experiment would
+  require a safe dedicated maintenance window or separate machine. This run
+  cannot establish it, so the S25 table gate is **not** complete. Per-process
+  VRAM also remains unavailable on this WSL NVIDIA telemetry path; only
+  device-wide observations are reported. Dependent S26–S32 and S37/S39/S46/S47
+  are not unblocked by this bounded result. Independent eligible slices may
+  proceed in table order.
+- S25a contract: native `/v1/generate` returns monotonic service-phase
+  `timings_ms.prefill` and `timings_ms.decode` with a complete, model-identified
+  terminal response. The opt-in `scripts/benchmark_runtime_v1.py` runs an
+  authenticated loopback service twice, measures first/repeat process load,
+  first visible UTF-8 text, per-request wall/prefill/decode and token counts,
+  process RSS high-water, sampled NVIDIA process/device VRAM, and p50/p95 over
+  raw samples. The binary and installed catalog model are SHA-256-identified;
+  the blob is rehashed after measurement. Reports are exclusively created,
+  retain partial samples on failure, and never include the temporary key.
+- S25a evidence: fresh CUDA-targeted `main.mojo` build passed. Focused
+  `test_local_protocol.mojo` passed; six synthetic Python benchmark tests
+  covered stream framing, identity/count/timing refusal, p95 calculation,
+  catalog identity, exclusive failure artifacts and partial-sample retention.
+  The same built binary passed all 32 independent HTTP v1 fixtures, including
+  the new nonstream/NDJSON timing fields. An opt-in Gemma 4 E2B/RTX 4070 WSL
+  smoke run (`.aesir/s25a-final.json`, untracked) completed two process loads
+  in 37.21/37.91 s and six streaming requests. Its two measured arithmetic
+  replies had p50/p95 wall latency 2.139/2.140 s; the two long-prompt replies
+  had 13.321/13.328 s. The model blob hash matched the catalog pin. These
+  tiny smoke samples are not the S25 baseline.
+- Reproduce S25a: build `main.mojo` for the supported CUDA accelerator, then
+  run `python3 scripts/benchmark_runtime_v1.py --binary BUILD --model
+  gemma4-e2b:latest --store .aesir/models --context 512 --max-tokens 12
+  --samples 2 --output NEW-REPORT.json` from the repository root. The output
+  path must not exist; run with no other intentional GPU benchmarks active.
+- S25a limits: per-process VRAM is unavailable on this WSL driver (`null` in
+  both loads); sampled device-wide peaks were 3485/3483 MiB against a 370 MiB
+  prelaunch observation and may include unrelated workloads. First/repeat
+  process launches do not establish cold/warm OS-cache or cold-host states.
+  TTFT is first decoded text observed by a loopback client; phase timers
+  include service work rather than isolated GPU kernels. The repository
+  documentation checker still reports its 66 known consistency issues; the
+  earlier counted Mojo suite stall is not claimed resolved. The S25a smoke
+  was superseded for retained baseline purposes by S25b below.
+- S25b contract/evidence: retained
+  `docs/evidence/s25-gemma4-e2b-rtx4070-2026-10-16.json` and interpretation in
+  `docs/evidence/s25-runtime-benchmark-2026-10-16.md`. On WSL2/RTX 4070 Laptop
+  GPU, driver 610.88, the pinned Gemma 4 E2B blob and native binary hashes are
+  in the report. Two fresh service processes became ready in 36.426/37.605 s.
+  Each of two fixed public prompts has one warmup and five measured streaming
+  samples. Independent `validate_runtime_baseline_v1.py` accepted all 12 raw
+  samples and recomputed p50/p95, TTFT and phase-throughput medians; its two
+  synthetic tests include eleven fail-closed mutations. The runner's six tests
+  also passed. Arithmetic request p50/p95 was 2.137/2.142 s; long-prompt
+  p50/p95 was 14.041/14.043 s. Process high-water RAM was 4,619,064/
+  4,620,008 KiB. Device-wide sampled peaks were 3483/3485 MiB versus 370
+  MiB prelaunch; process VRAM remained `null`. The one-token arithmetic decode
+  is not a sustained generation speed claim. `check_doc_drift.py` still reports
+  the same 66 pre-existing repository consistency issues; none names a new
+  S25b file.
+- S25b remaining gate: controlled cold/warm host-state loads and attributable
+  process VRAM cannot be inferred from two fresh processes and device-wide
+  samples. A cold-host experiment is not authorized within this unattended
+  heartbeat; no cache flush, reboot or driver reset was attempted. Preserve
+  the missing-sensor/null field and revisit only with an observable path or
+  explicit maintenance-window authorization.
+
+### S26–S32, S34–S48
 
 - Status: queued; use the corresponding table row as the initial slice contract.
 - Append implementation decisions, commands, results and remaining gates as each
   slice becomes active. No unchecked row implies an implemented feature.
+
+### S33 — Bounded local terminal experience
+
+- Parent status: active/partial. S05, S13, and S18 prerequisites are recorded
+  above. S33a improves model browsing, S33b adds bounded read-only history
+  and command discovery, and S33c adds a bounded line-mode multiline composer.
+  S33d makes copy/export guidance width-aware and verifies private full-text
+  export. S33e verifies compose cancellation under redirected EOF and real
+  SIGINT. S33f bounds mixed-script previews by conservative terminal-cell
+  estimates. S33g verifies draft resize and redirected output. S33h adds
+  bounded pages across long committed turns. Full-screen cursor editing,
+  transcript-log scrollback and exact grapheme-width behavior remain open;
+  S33i introduces the guarded terminal-mode primitive, S33j the bounded
+  cursor-state primitive, S33k the raw-key classifier, S33l the UTF-8
+  text-byte assembler, S33m their model-free PTY orchestration and S33n a
+  bounded draft-frame generator and S33o a model-free alternate-screen PTY
+  lifecycle and S33p bracketed-paste safety. S33q wires their guarded
+  opt-in `/edit` entry point into native CUDA chat; S33r hardens undersized
+  terminal and live-resize recovery. S33s exercises the same PTY workflow
+  against an installed non-Gemma family without changing model bytes. S33t
+  detects idle terminal resize without consuming draft input. S33u preserves
+  paced bracketed paste through the idle boundary. S33v keeps the `/edit`
+  control legend readable at the minimum supported terminal width. S33w
+  checks that the advertised Escape cancellation is distinct from arrow-key
+  escape sequences in a narrow real PTY. S33x introduces a read-only,
+  bounded chronological transcript window primitive. S33y adds a model-free
+  pager and fixed-height view, S33z binds it to a real PTY, and S33aa exposes
+  `/transcript` in native CUDA chat. S33ab verifies narrow/wide physical
+  Unicode paging on installed Qwen and Gemma. Parent acceptance is still
+  partial: exact grapheme-cell handling, Llama physical UI and independent
+  user trials remain open.
+- S33a contract: `cli/model_selector.mojo` owns ten-entry favorite-first pages
+  with stable global numeric IDs, `n`/`p` navigation, `?` help, `q`/EOF/interrupt
+  cancellation, a visible-page blank-Enter default, and width-aware ASCII rows.
+  It measures the PTY width at each
+  render, so resize affects the next page without changing catalog identity.
+  A long model name is visibly clipped, while the number remains unique and
+  untrusted quantization metadata cannot inject terminal control characters.
+  `aesir show` remains the complete-metadata path. Selection still leaves
+  model resolution and GPU startup to the existing CUDA chat boundary.
+- S33a evidence: a fresh CUDA-targeted `main.mojo` build and standalone
+  `test_model_browser.mojo` build passed. Its unit checks cover page ordering,
+  24/80-column line bounds, favorite marker, stable final-page selection,
+  unsafe quantization suppression and invalid-page rejection.
+  `scripts/test_model_browser_pty.py` drove the
+  compiled harness at 80x24 and 24x24, selected page-two model 12, resized
+  from 24 to 80 columns between page renders, tested invalid input/help,
+  navigated back and cancelled. With the actual installed Gemma 4 E2B catalog,
+  redirected `q` and EOF both exited 0 without loading a model or hanging;
+  blank selection then `/bye` loaded the CUDA model and exited 0 with zero
+  turns. `check_doc_drift.py` still reports the same 66 existing consistency
+  issues, none naming a new S33a file. The previous all-model formatter
+  remains for existing callers/tests.
+- Remaining: the real PTY harness uses synthetic manifests and the same prompt
+  function; the catalog-backed smoke used redirected input rather than a PTY.
+  Transcript navigation, multiline editing, copy/export discoverability and
+  Unicode terminal behavior remained open after S33a.
+- S33b contract: `cli/chat_history.mojo` owns read-only five-turn newest-first
+  pages and bounded numbered-turn previews for both CUDA chat profiles.
+  `/history [page]`, `/turn N`, and a grouped `/help` are routed only between
+  turns; their output cannot mutate the committed turn list or sampler/KV
+  state. Strict positive-decimal page/turn parsing rejects overflow and
+  out-of-range selections. UTF-8 previews replace terminal controls and cap
+  output; `/export FILE` is the explicit full-text path. `cli/terminal_view.mojo`
+  shares the PTY width observation with the S33a model browser.
+- S33b evidence: fresh CUDA-targeted `main.mojo` and
+  `test_chat_history.mojo` builds passed. The history unit binary covered
+  empty, 12-turn/three-page, 1,024-turn/four-digit narrow layout, malformed
+  indices, Unicode, control replacement, preview truncation, help width and
+  read-only state. Rebuilt S33a model-browser unit and PTY checks passed after
+  the shared-width extraction. `scripts/test_chat_history_pty.py` used the
+  installed Gemma 4 E2B in real 80x24 then 24x24 PTY: one public Unicode
+  prompt committed, `/history`, `/turn 1`, `/help`, invalid `/history 2` and
+  `/bye` passed. `check_doc_drift.py` still reports the same 66 pre-existing
+  consistency issues.
+- S33b remaining gate: physical PTY exercised only one Gemma turn; Llama/Qwen
+  command routing compiled but lacked an equivalent physical PTY run. History
+  is bounded previews, not a full-screen scrollback. Grapheme/display-cell
+  widths, long mixed-script turns, multiline editing, and the remaining
+  copy/export usability workflow need S33c+ work. Parent acceptance remains
+  open.
+- S33c contract: `cli/chat_compose.mojo` owns an interactive line-mode draft
+  bounded to 128 lines and 65,536 UTF-8 bytes including separators. `/compose`
+  enters it in either native CUDA chat profile; blank lines are preserved,
+  `/undo` removes the last line, `/send` submits only a nonempty draft, and
+  `/cancel`, EOF or SIGINT discard the draft. `//` escapes a composer command.
+  Submitted text starting with `/` bypasses session-command routing and is
+  passed as literal prompt text. Draft text is not emitted to the durable
+  transcript, journal or model until `/send`. Prompt-file mode is unchanged.
+- S33c evidence: fresh CUDA-targeted `main.mojo` build passed; standalone
+  `test_chat_compose.mojo` passed empty, Unicode, blank-line, slash-content,
+  undo, exact-byte-boundary and 128-line checks. Rebuilt S33b history unit
+  passed. `scripts/test_chat_compose_pty.py` drove the actual installed Gemma
+  4 E2B through a real 80x24 PTY: cancel kept history empty, `//send` plus
+  undo stayed in compose, and `/send` committed one Unicode multiline turn
+  beginning with literal `/bye`; subsequent `/history` and `/bye` passed.
+  `check_doc_drift.py` still fails on the same 66 pre-existing consistency
+  issues. No model download or other fixture change was performed.
+- S33c remaining gate: this is line-mode composition, not a full-screen
+  cursor editor. Physical EOF/SIGINT during compose, terminal-width changes
+  while composing, and Llama/Qwen PTY paths were not exercised. The parent
+  S33 acceptance gate remains open for those cases, full scrollback and
+  copy/export ergonomics.
+- S33d contract: history and turn-detail footers explicitly explain terminal
+  selection for copying and `/export FILE` for full text at narrow, mid-width
+  and 80-column terminals. Help lists the same path without claiming clipboard
+  integration. The existing exclusive, owner-private export boundary remains
+  the only file-write path; no clipboard library or network dependency is
+  introduced.
+- S33d evidence: fresh CUDA-targeted `main.mojo` build and rebuilt
+  `test_chat_history.mojo` passed. Unit assertions cover copy/export guidance
+  and per-line bounds at 24, 50, 79 and 80 columns. The revised
+  `test_chat_history_pty.py` passed with the installed Gemma 4 E2B through an
+  actual 80x24 then 24x24 PTY: Unicode history/turn/help, owner-private
+  Markdown export containing the full Unicode turn, and duplicate-path
+  refusal without changing the first export. `check_doc_drift.py` still
+  reports the same 66 pre-existing repository consistency issues.
+- S33d remaining gate: terminal selection/copy is user-interface guidance,
+  not programmatic clipboard integration or an automated clipboard test.
+  Full-screen scrollback/editing, broader Unicode cell/grapheme behavior,
+  redirected-output/resize combinations, and non-Gemma physical PTY chat
+  paths are still open. Parent S33 acceptance remains partial.
+- S33e contract: verify that EOF (including a final partial line), empty
+  `/send`, and real SIGINT cannot submit or commit a draft. Add a model-free
+  redirected-input harness and extend the already installed Gemma PTY smoke;
+  do not modify model/session ownership or weaken the explicit `/send` gate.
+- S33e evidence: a fresh CUDA-targeted `tests/chat_compose_input.mojo` harness
+  build and `scripts/test_chat_compose_input.py` passed empty EOF, partial
+  final-line EOF, empty `/send` followed by EOF, and explicit Unicode `/send`.
+  The revised `scripts/test_chat_compose_pty.py` passed with the installed
+  Gemma 4 E2B: SIGINT discarded a nonempty draft, history remained empty,
+  and subsequent multiline Unicode generation and normal exit still worked.
+  It reused the S33d native CUDA binary; no application source changed in
+  this test-only slice and no model data was downloaded.
+- S33e remaining gate: Llama/Qwen physical PTY paths, resize while composing,
+  and full-screen editing/scrollback are still untested or unimplemented.
+  Parent S33 acceptance remains partial.
+- S33f contract: `cli/chat_history.mojo` charges each sanitized non-ASCII
+  scalar at most two terminal cells, reserves cell width for truncation dots,
+  and bounds `/turn N` detail to a single terminal row per speaker. This
+  prevents long East-Asian/emoji text from overflowing the fixed-width
+  history/turn previews without relying on process locale, clipboard access,
+  or a terminal-specific Unicode table. Full text remains available through
+  the existing explicit private `/export FILE` path.
+- S33f evidence: fresh CUDA-targeted `main.mojo` and rebuilt
+  `test_chat_history.mojo` passed. Unit cases cover ASCII exact-fit and
+  truncation, CJK/emoji conservative width, 24-column history/detail, and
+  mixed-script detail at 24/50/80 columns. The revised
+  `scripts/test_chat_history_pty.py` passed using the installed Gemma 4 E2B:
+  a long CJK/emoji prompt generated, the 24-column history row stayed within
+  a two-cell-per-non-ASCII bound after resize, 80-column detail kept valid
+  Unicode, and private full-text export retained the untruncated prompt.
+  `check_doc_drift.py` still reports the same 66 pre-existing issues.
+- S33f remaining gate: this conservative estimate may truncate earlier than
+  necessary and is not an exact grapheme/display-cell algorithm across
+  terminals, emoji fonts or composed sequences. Full-screen editing and
+  scrollback, resize while composing, redirected-output combinations, and
+  non-Gemma physical PTY paths remain open. Parent S33 acceptance is partial.
+- S33g contract: prove that resizing the PTY during an unsubmitted draft does
+  not reset or reinterpret draft lines, and that a piped/redirected native
+  CUDA chat can select an installed model, compose Unicode, view history and
+  exit without ANSI output. Keep the model-free EOF harness and actual PTY
+  checks distinct; do not infer terminal behavior from redirected tests.
+- S33g evidence: the revised `scripts/test_chat_compose_pty.py` passed with
+  the installed Gemma 4 E2B after an 80-to-24-to-80-column resize mid-draft;
+  it still verified cancel, SIGINT, undo, literal slash content, Unicode
+  submission and one committed turn. New `scripts/test_chat_redirected.py`
+  passed with the same installed model and captured stdout: default model
+  selection, Unicode `/compose` and `/send`, `/history`, one committed turn,
+  normal exit and no ANSI escape sequence. Both reused the S33f native CUDA
+  binary; this was a test/documentation slice with no application code change
+  or model download.
+- S33g remaining gate: exact grapheme-cell behavior and full-screen
+  scrollback/editor remain unimplemented. Other installed model profiles and
+  a wider set of terminal/locale combinations were not physically exercised.
+  Parent S33 acceptance remains partial.
+- S33h contract: `/turn N [page]` walks every sanitized user/assistant scalar
+  in a committed turn with one terminal-width row per speaker and explicit
+  page/final-page numbers. A single page number applies to both speakers; a
+  shorter side is blank after it ends. Parsing rejects zero, overflow, extra
+  arguments and out-of-range pages. `cli/chat_history.mojo` shares one UTF-8
+  sanitizer between short previews and the page scanner, with no model/KV or
+  conversation mutation. `/export FILE` remains the exact full-text path.
+- S33h evidence: fresh CUDA-targeted `main.mojo` and
+  `test_chat_history.mojo` builds passed. Unit tests covered short/long page
+  order, 24-column CJK/emoji boundaries, malformed pages, a shorter speaker,
+  1,024-turn history, and 240/24-column final pages of a 1 MiB assistant
+  answer; the final unit binary reported 0.06 seconds elapsed and 13,460 KiB
+  peak RSS in WSL. Revised `scripts/test_chat_history_pty.py` passed with the installed
+  Gemma 4 E2B: a 50-CJK-plus-Unicode prompt spanned two 80-column turn pages,
+  page two retained the tail, 24-column history remained bounded, and the
+  exact full prompt survived owner-private export. The first PTY run exposed
+  an overbroad test assertion matching generated assistant text; narrowing it
+  to the user row made the physical test pass. `check_doc_drift.py` remains at
+  66 pre-existing repository consistency issues.
+- S33h remaining gate: the pager sanitizes terminal controls, so it is not a
+  byte-exact transcript viewer; use `/export FILE` for original prose.
+  Full-screen scrollback of commands/system output and cursor editing remain
+  unimplemented, and Llama/Qwen PTY profiles lack physical coverage. Parent
+  S33 acceptance remains partial.
+- S33i contract: `cli/terminal_input.mojo` owns a scoped Linux raw-mode lease
+  isolated from model/session state and existing line-mode `/compose`. It
+  refuses redirected stdin or stdout, snapshots termios before mutation,
+  enters raw mode only for a real TTY, and restores the original state on
+  explicit release or scope teardown. This is a prerequisite for a bounded
+  cursor editor, not a user-visible editor feature.
+- S33i evidence: fresh CUDA-targeted build of
+  `tests/test_terminal_input.mojo` passed. `scripts/test_terminal_input_pty.py`
+  verified redirected refusal, noncanonical/no-echo input on a real Linux
+  PTY, and exact original termios restoration after both normal completion
+  and an injected exception. No model was loaded and no application entrypoint
+  imported the new module in this slice.
+- S33i remaining gate: no cursor editing, redraw, Unicode insertion,
+  bracketed paste, SIGINT handling or PTY resize behavior is implemented on
+  top of this primitive yet. Abnormal process termination may bypass scope
+  teardown; no claim of recovery from SIGKILL/power loss is made. The fixed
+  termios buffer and PTY evidence cover Linux x86_64/glibc in this environment,
+  not every libc or platform. Parent S33 acceptance remains partial.
+- S33j contract: `cli/cursor_draft.mojo` owns model-free UTF-8 text and a byte
+  cursor kept on scalar boundaries. It supports bounded insertion, left/right,
+  home/end and backspace without splitting a UTF-8 scalar; rejected inserts
+  preserve text and cursor. It shares the current `/compose` 64 KiB and
+  128-line limits but does not replace `/compose` or touch model/session state.
+- S33j evidence: a fresh CUDA-targeted build and run of
+  `tests/test_cursor_draft.mojo` passed empty/end boundaries, CJK, emoji and
+  variation-selector movement, middle insertion/deletion, exact byte and line
+  limits, and capacity recovery. A fresh build/run of the existing
+  `tests/test_chat_compose.mojo` also passed. No model or PTY was needed.
+- S33j remaining gate: this is scalar-boundary state, not grapheme-cluster
+  navigation or display-cell measurement; combining sequences may still be
+  traversed internally. Key decoding, redraw, paste/resize/interrupt behavior,
+  chat wiring and physical PTY acceptance remain open. Parent S33 is partial.
+- S33k contract: `cli/terminal_keys.mojo` incrementally classifies raw bytes
+  into printable text-byte, Enter, Backspace, arrows, Home/End, Delete,
+  Escape, interrupt and EOF events without owning termios, terminal redraw or
+  chat state. Incomplete escape sequences remain pending until a caller flush;
+  unknown and overlong CSI sequences are consumed without leaking their tail
+  into text events. The decoder itself is not a UTF-8 validator.
+- S33k evidence: a fresh CUDA-targeted build/run of
+  `tests/test_terminal_keys.mojo` passed controls, navigation, delete, lone and
+  incomplete escape flush, unknown CSI, overlong CSI with both a final byte
+  at the length boundary and a longer drained sequence, and recovery of the
+  following printable byte. Rebuilt `tests/test_cursor_draft.mojo` passed;
+  `scripts/test_terminal_input_pty.py` also passed against its previously
+  built native harness. No model was loaded or downloaded.
+- S33k remaining gate: the caller still needs an idle-timeout policy and
+  UTF-8 assembly/validation, bracketed paste policy, redraw, resize, signal
+  handling and chat integration. This unit test is not a physical keyboard or
+  end-to-end editor acceptance pass. Parent S33 remains partial.
+- S33l contract: `cli/terminal_utf8.mojo` assembles incremental text bytes
+  into complete UTF-8 scalars without emitting partial sequences. It rejects
+  malformed, overlong, surrogate and out-of-range encodings, ASCII/C1 terminal
+  controls and selected invisible/directional format controls. A malformed
+  continuation is discarded while its following printable byte is reprocessed;
+  the caller can flush a truncated scalar on a non-text event. Valid combining
+  marks and emoji joiners remain available for ordinary Unicode input.
+- S33l evidence: fresh CUDA-targeted build/run of
+  `tests/test_terminal_utf8.mojo` passed ASCII, accented, CJK, emoji and
+  combining input; stray continuations, overlong encodings, surrogates,
+  out-of-range scalars, ASCII/C1 controls, bidi override/isolate, truncated
+  flush, valid joiner, and recovery of following ASCII/CJK. Fresh rebuilt
+  S33k key and S33j cursor-state tests passed. No model or PTY was needed.
+- S33l remaining gate: key events, text assembly, cursor state and terminal
+  lease are not yet orchestrated together. An idle-timeout/flush policy,
+  bracketed paste, grapheme-aware movement/redraw, resize/signal handling and
+  physical PTY/chat acceptance remain open. Parent S33 is partial.
+- S33m contract: `cli/terminal_events.mojo` polls raw stdin and an optional
+  existing interrupt descriptor, composes S33k/S33l into whole-scalar text and
+  control events, uses 30 ms escape and 250 ms incomplete-scalar idle flushes,
+  and discards partial UTF-8 on any non-text key. The caller retains ownership
+  of the S33i terminal lease and S33j draft; neither chat nor model state is
+  touched. EOF is distinct from cancellation; raw Ctrl+C and signalfd
+  interruption both produce the cancellation event.
+- S33m evidence: fresh CUDA-targeted build of
+  `tests/test_terminal_events.mojo` and
+  `scripts/test_terminal_events_pty.py` passed a real Linux PTY: Unicode
+  middle insertion/deletion, Ctrl+C cancellation, malformed overlong bytes,
+  rejection of a UTF-8 scalar split by an arrow sequence, lone-Escape and
+  truncated-scalar idle recovery, redirected refusal, and exact termios
+  restoration after submit/cancel. The test reused no model and downloaded
+  nothing. The first audit found the cross-escape partial-scalar leak; a flush
+  on every non-text event fixed it and the added case passed.
+- S33m remaining gate: the PTY harness does not render a draft, exercise
+  bracketed paste, resize or external signalfd interruption, or route into a
+  real CUDA chat. The 30/250 ms idle thresholds are local-terminal policy,
+  not proven across delayed transports. Grapheme-aware movement and complete
+  S33 user-facing acceptance remain open; parent S33 is partial.
+- S33n contract: `cli/terminal_view.mojo` owns the scalar sanitizer shared
+  by history and the new `cli/terminal_editor_view.mojo`. The latter returns
+  exactly one safe row per requested terminal row for 24..240 columns and
+  8..80 rows, keeps a visible inline cursor marker inside bounded horizontal
+  and vertical windows, and clips long or hostile draft text without emitting
+  raw terminal controls. This is pure presentation over S33j state, not ANSI
+  output or chat routing.
+- S33n evidence: fresh CUDA-targeted build/run of
+  `tests/test_terminal_editor_view.mojo` passed empty/Unicode rows,
+  24/80-column bounds, rejected invalid dimensions, long ASCII/CJK cursor
+  windows, 41-line vertical following, control-byte replacement and a 64 KiB
+  draft. The final test binary reported 0.03 seconds and 12,540 KiB peak RSS
+  in WSL. Fresh `main.mojo` build and rebuilt `test_chat_history.mojo` passed
+  after moving the sanitizer, preserving existing history behavior. No model
+  was loaded or downloaded.
+- S33n remaining gate: row generation is not interactive redraw; there is no
+  alternate-screen lifecycle, actual terminal cursor positioning, paste or
+  resize PTY coverage, nor CUDA-chat wiring. Non-ASCII width remains a
+  conservative estimate rather than exact grapheme-cell measurement. Parent
+  S33 acceptance remains partial.
+- S33o contract: `cli/terminal_editor_screen.mojo` owns the scoped alternate
+  screen and hidden physical cursor, writes S33n's sanitized fixed-height
+  rows in a bounded layout based on the actual PTY size on every draw, and
+  restores the previous screen on explicit close or scope teardown. It
+  refuses physical viewports below 24 columns or 8 rows rather than drawing
+  outside them. Raw LF is a distinct
+  Ctrl+J newline event while CR submits; existing line-mode `/compose` is
+  unchanged. A model-free harness composes the input, draft, and display
+  primitives without model/session ownership.
+- S33o evidence: fresh CUDA-targeted build of
+  `tests/test_terminal_screen.mojo` and
+  `scripts/test_terminal_screen_pty.py` passed a real Linux PTY: Unicode
+  middle edit, Ctrl+J multiline submission, 80x24 to 24x8 redraw while
+  preserving the draft, raw Ctrl+C cancellation, redirected refusal, and
+  exact termios/alternate-screen/cursor restoration on submit/cancel. A 23x7
+  PTY was refused and an injected Escape-path error unwound the screen and
+  termios. The first PTY run exposed a mistaken test keystroke position, not
+  an implementation defect; moving right before Ctrl+J made the intended
+  submission pass. A fresh `main.mojo` build plus rebuilt S33k key, S33n
+  view and S33b history unit binaries passed. No model was loaded or
+  downloaded.
+- S33o remaining gate: this is a model-free harness, not a chat command or
+  real inference workflow. Bracketed paste, physical external-signalfd
+  cancellation, precise grapheme-cell cursor placement, and full S33
+  usability/resize acceptance remain open. Parent S33 is partial.
+- S33p contract: the alternate-screen lease enables and disables bracketed
+  paste mode on entry/teardown. The key decoder recognizes ESC[200~/ESC[201~;
+  the event reader treats the enclosed bytes as one validated paste, never
+  as Enter or editor commands. CRLF becomes one draft newline, unsafe controls
+  are dropped, raw Ctrl+C can still cancel, and pastes exceeding 64 KiB or
+  128 lines are rejected as a whole before insertion. The same limits remain
+  enforced by `CursorDraft` against the current draft. This is still model-free.
+- S33p evidence: fresh CUDA-targeted `main.mojo`, S33k key,
+  `test_terminal_screen.mojo` and `test_terminal_events.mojo` builds passed.
+  The key unit recognized paste start/end and rejected unknown CSI. The real
+  PTY screen test passed pasted `/bye` plus Unicode on two lines without early
+  submission, CRLF normalization, Ctrl+C cancellation during paste, and exact
+  paste-mode/screen/termios restoration. Oversized 65,537-byte and 129-line
+  pastes were rejected, with cleanup, rather than submitted. Existing PTY
+  event workflows still passed. No model was loaded or downloaded.
+- S33p remaining gate: terminals that ignore bracketed-paste mode can still
+  send unmarked newlines as Enter; delayed transport and literal embedded
+  end delimiters are not physically covered. The rejected-paste harness exits
+  with a test error rather than user-facing guidance. CUDA-chat routing,
+  precise grapheme placement, and parent S33 acceptance remain open.
+- S33q contract: `/edit` is an explicit interactive-only full-screen draft
+  route in both Gemma and Llama CUDA chat loops. It submits nonempty text as
+  literal prompt content, including leading slash commands, while `/compose`
+  and redirected input retain their existing behavior. Enter submits,
+  Ctrl+J inserts a newline, cursor/edit keys act on scalar boundaries, and
+  Esc/Ctrl+C cancel without a turn. A rejected or over-limit paste leaves the
+  current draft intact with visible guidance. The screen, bracketed-paste
+  mode and termios are restored on every tested exit path.
+- S33q evidence: fresh CUDA-targeted `main.mojo` and model-free editor harness
+  builds passed. `test_chat_editor_pty.py` passed redirected refusal, empty
+  submit refusal, Ctrl+J insertion, literal Unicode multiline paste, UTF-8 forward deletion,
+  Ctrl+C cancellation, over-limit paste guidance and terminal restoration.
+  The installed Gemma 4 E2B CUDA PTY smoke passed: a cancelled `/edit` draft
+  did not enter history, external SIGINT cancelled another draft, and pasted
+  `/bye` plus Unicode committed one literal turn visible in history. The first
+  external-SIGINT run exposed unread draft bytes entering the next cooked chat
+  prompt; cancellation now flushes pending TTY input before restoring termios,
+  and the rerun passed. Existing redirected CUDA compose/history/no-ANSI and
+  physical CUDA `/compose` PTY regressions passed. Cursor draft, editor view,
+  raw terminal lease, screen PTY and help-width unit regressions passed. No
+  model was downloaded.
+- S33q remaining gate: full S33 acceptance is not claimed. The editor uses
+  scalar rather than grapheme-cluster cursor steps, has no transcript
+  scrollback, and has not been physically exercised with Llama/Qwen, delayed
+  paste transport, or unmarked paste. Narrow/wide hardware usability remains
+  to verify.
+- S33r contract: `/edit` refuses a viewport below 24 columns or eight rows
+  before entering raw/alternate-screen mode. If the viewport becomes too
+  small during an unfinished draft, its next redraw discards only that draft,
+  restores paste mode, prior screen and termios, and returns to the live chat
+  prompt with a readable reason. Supported 24- and 120-column viewports keep
+  the draft through a resize. The same cleanup applies if initial redraw
+  fails after the preflight check.
+- S33r evidence: rebuilt model-free `/edit` harness and CUDA-targeted
+  `main.mojo` passed. Model-free PTY tests passed initial 23x7 refusal with
+  untouched termios/screen and mid-draft shrink cancellation with restoration.
+  Installed Gemma CUDA PTY chat passed 23-column refusal, active-editor shrink
+  and recovery to chat, then a 24-to-120-column resize retaining an unsubmitted
+  draft; raw Ctrl+C, external SIGINT, paste and one committed turn still passed.
+  The physical test first hit a test-harness race that read the paste-mode
+  marker and then waited for a frame already consumed in the same PTY read;
+  it now awaits the complete first frame and passed. No model download.
+- S33r remaining gate: resize is checked on the next input/redraw, not from a
+  dedicated SIGWINCH handler, so a too-small frame can remain visible until
+  the next key. Exact grapheme-cell rendering, transcript scrollback,
+  Llama/Qwen physical UI paths, delayed/unmarked paste and parent S33
+  acceptance remain open.
+- S33s contract: make the opt-in CUDA `/edit` PTY acceptance harness
+  accept an explicit already-installed model path as well as its existing
+  favorite-first chooser mode. Exercise a real Qwen 3 0.6B Q4_K_M session
+  through undersized refusal, resize, cancellation, literal Unicode paste,
+  one committed turn and history. Preserve the Gemma chooser regression.
+  The exact commands are a fresh CUDA-targeted `main.mojo` build followed by
+  `python3 scripts/test_chat_editor_cuda_pty.py BINARY --model
+  .aesir/models/Qwen3-0.6B-Q4_K_M.gguf --expect-model qwen3-0.6B` and the
+  chooser-mode invocation.
+  No new model download, catalog mutation, or Llama claim is in scope.
+- S33s evidence: the already installed Qwen 3 0.6B Q4_K_M GGUF was 396,705,472
+  bytes and reported `VERIFIED`/`READY` with native `qwen3` profile on local
+  inspection (inspection alone did not prove execution). A fresh CUDA-targeted
+  `main.mojo` build passed. The explicit-path PTY run loaded `model=qwen3-0.6B`
+  and passed undersized refusal, live resize/shrink recovery, raw and external
+  SIGINT cancellation, literal Unicode multiline paste, one generated turn,
+  history and normal exit. The chooser-mode Gemma 4 E2B rerun passed the same
+  workflow. Neither run downloaded a model or changed the catalog.
+- S33s remaining gate: the local Llama/Stheno GGUF path is zero bytes, so a
+  physical Llama `/edit` run is unavailable without a separately authorized
+  model acquisition. Exact grapheme-cell behavior, transcript scrollback,
+  delayed/unmarked paste, user usability trials and parent S33 acceptance
+  remain open. This Qwen result is one named quantization, not broad model
+  compatibility.
+- S33t contract: only the `/edit` caller opts into a bounded idle
+  wakeup in the terminal event reader. An unchanged viewport must not redraw;
+  a valid resize must redraw the existing draft without a key, and a resize
+  below 24x8 must cancel only the draft, restore terminal state and return to
+  live chat. Existing key/UTF-8/paste/interrupt semantics and non-editor event
+  callers keep their prior behavior. Acceptance: rebuilt event/editor harnesses
+  and CUDA-targeted `main.mojo`; PTY checks for idle no-write, 80x24 to 24x8
+  redraw and 23x7 cancellation without input; rerun physical CUDA editor and
+  redirected compose regressions on installed models only.
+- S33t evidence: rebuilt `test_chat_editor.mojo`, `test_terminal_events.mojo`,
+  `test_terminal_screen.mojo` and CUDA-targeted `main.mojo` passed. The model-free
+  PTY held an unchanged editor for 750 ms without extra output, then observed
+  an 80x24-to-24x8 redraw and 23x7 draft cancellation with termios, cursor,
+  paste mode and prior screen restored, all without a key. Existing event and
+  screen PTY tests passed with their default blocking behavior; a zero-timeout
+  busy-loop request was rejected. The physical
+  Qwen 3 Q4_K_M CUDA editor run passed idle shrink/recovery, idle valid resize,
+  cancellation, paste, one committed turn and history. Redirected installed
+  Gemma CUDA compose/history/Unicode/no-ANSI regression passed. No model was
+  downloaded.
+- S33t remaining gate: `/edit` polls terminal dimensions at most four times
+  per second while idle; this is not a SIGWINCH-driven zero-wakeup design and
+  does not prove display behavior on every terminal emulator. Exact grapheme
+  cells, transcript scrollback, Llama physical UI, delayed/unmarked paste,
+  independent usability trials and parent S33 acceptance remain open.
+- S33u contract: a bracketed paste may arrive in PTY chunks separated
+  by more than the 250 ms idle check. Preserve CRLF normalization, one UTF-8
+  scalar split across delayed bytes, and a split ESC[201~ terminator without
+  treating any pasted content as Enter or a chat command. Drop incomplete
+  scalars only when the paste actually ends or is cancelled. Add a model-free
+  paced PTY regression and rerun the editor/event harnesses plus a CUDA-targeted
+  build; do not infer support for terminals that omit bracketed-paste markers
+  or for literal marker bytes embedded in pasted content.
+- S33u evidence: the new real-PTY test first failed on the S33t binary: `/bye`
+  and its newline survived, but the delayed three-byte Unicode scalar was
+  dropped after the 250 ms idle flush. The event reader now preserves a partial
+  UTF-8 scalar while `in_paste` and still flushes it at the paste terminator or
+  cancellation. Rebuilt model-free `/edit` and event harnesses passed paced
+  chunks 380 ms apart across CRLF, UTF-8 bytes and ESC[201~, with no early
+  submission, correct literal text and restored terminal mode. A separate
+  incomplete-scalar-at-terminator check passed. Fresh CUDA-targeted `main.mojo`
+  and the installed Qwen 3 Q4_K_M CUDA editor smoke passed. No model download.
+- S33u remaining gate: a terminal that ignores bracketed-paste mode sends
+  unmarked newlines that cannot be distinguished reliably from Enter; use
+  `/compose` in that environment. Literal ESC[201~ bytes inside a paste are
+  indistinguishable from the protocol terminator. The test covers paced PTY
+  delivery, not every terminal emulator or arbitrary transport failure.
+  Exact grapheme cells, transcript scrollback, Llama physical UI, user trials
+  and parent S33 acceptance remain open.
+- S33v contract: the `/edit` frame must show an untruncated send, newline and
+  cancel hint at 24 columns, with fuller labels at 50 and 80 columns. Keep
+  exactly the existing row count and sanitation rules, including on resize;
+  do not change key bindings or draft state. Verify model-free row rendering
+  and a real-PTY resize from wide to 24 columns, then rebuild native CUDA
+  chat. Acceptance commands: from `aesir_engine`, `mojo run
+  tests/test_terminal_editor_view.mojo` and `mojo build main.mojo
+  --target-accelerator sm_89`; from the repository root, `python3
+  scripts/test_chat_editor_pty.py aesir_engine/test_chat_editor` after
+  rebuilding that harness.
+- S33v evidence: `mojo run tests/test_terminal_editor_view.mojo` passed at
+  24, 47, 50, 51 and 80 columns, including fixed frame height and row-cell
+  bounds. Rebuilt `tests/test_chat_editor.mojo`; its real-PTY harness passed
+  80-to-24-column idle resize with both control legends visible, plus the
+  existing submit, cancel, paced-paste and terminal-restoration paths. A
+  fresh CUDA-targeted `main.mojo` build passed using the installed `.pixi`
+  Mojo/MAX package root and import path. Initial attempts with the global
+  Mojo wrapper and the direct `.pixi` executable without package variables
+  failed on missing MAX and standard-library imports respectively; those
+  were environment-selection errors, not successful build evidence.
+- S33v remaining gate: exact grapheme-cell rendering, transcript scrollback,
+  Llama physical UI, broader terminal-emulator coverage and independent
+  usability trials remain open. Parent S33 acceptance is partial.
+- S33w contract: at the minimum 24-column, eight-row PTY, a lone Escape
+  cancels an unsubmitted draft and restores terminal mode, while a complete
+  left-arrow escape sequence edits without cancelling or submitting early.
+  Keep the previously advertised controls and draft semantics unchanged.
+  Rebuild the model-free `/edit` harness and run its real-PTY suite, the key
+  decoder unit and editor row checks. This is a keyboard acceptance slice,
+  not a Unicode grapheme or transcript-scrollback claim.
+- S33w evidence: rebuilt the model-free `test_chat_editor` harness and ran
+  `scripts/test_chat_editor_pty.py` successfully. At 24x8, an unsubmitted
+  `PRIVATE` draft followed by lone Escape cancelled with restored termios and
+  alternate screen; `AB`, left arrow, `!`, Enter submitted `A!B` without
+  misclassifying the arrow as cancellation. The existing redirected, resize,
+  paced-paste, submit and Ctrl+C cases also passed. Fresh
+  `tests/test_terminal_keys.mojo` and `tests/test_terminal_editor_view.mojo`
+  runs passed. No application source or CUDA/model path changed, so this is
+  verification of the S33v visible hint rather than a new feature claim.
+- S33w remaining gate: exact grapheme cells, transcript scrollback, Llama
+  physical UI, broader terminal-emulator coverage and user trials remain.
+  Arrow sequences arriving more than the reader's 30 ms Escape window apart
+  may be classified as cancellation; this PTY test sends the sequence together.
+- S33x contract: extend `cli/chat_history.mojo`, the existing read-only
+  conversation presentation owner, with a resumable chronological transcript
+  window. Each call emits at most 1..80 sanitized rows at 24..240 columns,
+  preserves explicit line breaks, reports an exact continuation cursor across
+  speakers and turns, rejects invalid or mid-UTF-8 cursors, and never
+  materializes the full transcript in its output. The primitive must not
+  mutate the conversation, infer model state, write files or claim an
+  interactive viewer.
+  Test empty, multiline, controls, Unicode, turn boundaries, narrow width,
+  invalid cursors and a maximum-size turn. Acceptance: `mojo run
+  tests/test_transcript_window.mojo` and the existing history/editor units;
+  build `main.mojo` with the installed Mojo/MAX environment if it compiles
+  this shared CLI owner.
+- S33x evidence: `mojo run tests/test_transcript_window.mojo` passed empty,
+  multiline, exact-width newline, sanitized-control, 24-cell Unicode,
+  cross-speaker/turn, malformed-cursor and maximum 1 MiB assistant-turn
+  cases. A resumed long reply and final-byte lookup returned exact offsets.
+  A 240-column by 80-row
+  window emitted only its requested rows. The existing
+  `tests/test_chat_history.mojo` and `tests/test_terminal_editor_view.mojo`
+  passed. A fresh CUDA-targeted `main.mojo` build passed using the installed
+  `.pixi` Mojo/MAX environment. The primitive reads committed conversation
+  data only; no model or file operation was performed. Architect kept this
+  within the existing `chat_history` presentation owner, and Skald favored
+  the plain `TranscriptWindow` name over a command that would overpromise an
+  unwired viewer.
+- S33x remaining gate: a user-facing terminal navigation loop, physical PTY
+  acceptance, exact grapheme cells, Llama UI and independent user trials.
+  The caller must carry the returned cursor; no reverse navigation or global
+  page index is supplied yet. Conversation validation still scans the whole
+  bounded state on each page, so repeated paging of very long histories has
+  not been performance-benchmarked. Parent S33 acceptance is partial.
+- S33y contract: `cli/terminal_transcript_view.mojo` owns only in-memory
+  forward/back page state and a sanitized fixed-height frame over S33x. It
+  starts at the oldest committed turn, never mutates conversation or model
+  state, keeps at most 128 page starts, and preserves the current continuation
+  point while clearing stale back-history on terminal resize. The view accepts
+  24..240 columns and 8..80 rows, emits exactly that many width-bounded rows,
+  and offers clear narrow/wide navigation hints. Verify cross-turn next/back,
+  end-of-log behavior, 24/80-column frames, resize, empty history, controls,
+  and bounded page history with a model-free unit. No raw input, terminal
+  lease, command wiring or physical PTY claim belongs in this slice.
+- S33y evidence: `mojo run tests/test_terminal_transcript_view.mojo`
+  passed empty history, chronological cross-turn forward/back, end-of-log,
+  sanitized control text, turn-count headers, exact 24x8, 80x8 and 80x80
+  frames, resize cursor retention, failed-resize-render state preservation,
+  invalid viewport refusal, and 140 forward pages while retaining at most
+  128 page starts. The source conversation remained unchanged. A first test
+  run caught a missing wide end-of-log copy hint; the footer was corrected
+  before the passing run. No PTY lease, CUDA build or inference was exercised
+  for this pure view module.
+- S33y remaining gate: raw-key navigation and terminal restoration in a real
+  PTY, CUDA-chat command wiring, exact grapheme cells, Llama UI and user trials.
+  Back navigation is intentionally limited to the most recent 128 pages, and
+  resizing starts a fresh back-history at the current continuation point.
+  Parent S33 acceptance is partial.
+- S33z contract: connect the bounded S33y pager to the existing raw-key
+  reader and alternate-screen lease in a model-free, read-only PTY viewer.
+  `n`/down advances, `p`/up returns, and `q`/Escape/Ctrl+C exits without
+  applying pasted commands. Refuse redirected or undersized streams before
+  changing terminal mode; poll for resize and restore termios, paste mode,
+  cursor and prior screen on normal exit or an undersized resize. Reuse the
+  shared screen writer without changing `/edit` behavior. Do not yet claim a
+  CUDA-chat command, model-backed UI, exact grapheme cells or user trials.
+- S33z evidence: a fresh model-free viewer binary passed a real-PTY suite for
+  first/next/previous pages by letter and arrow keys, inert bracketed paste,
+  unchanged idle frames,
+  24-to-80-column redraw, below-minimum resize closure, q, lone-Escape and
+  Ctrl+C exit, redirected and undersized refusal, and exact
+  termios/alternate-screen restoration.
+  S33x/S33y window and pager units, editor row unit, and rebuilt `/edit` real
+  PTY suite passed. A fresh CUDA-targeted `main.mojo` build passed using the
+  installed `.pixi` Mojo/MAX environment; no model was loaded.
+- S33z remaining gate: the viewer is a model-free harness, not a native chat
+  command. Exact grapheme/display cells, Llama physical UI and independent
+  usability trials remain open; parent S33 remains partial.
+- S33aa contract: expose the read-only S33z viewer as explicit `/transcript`
+  in both Gemma and Llama native CUDA chat loops, preserving the existing
+  conversation, model and sampler state. Pass the chat interrupt descriptor
+  to the viewer, refuse redirected output without ANSI/raw mode, and add
+  narrow/wide help and runtime guidance. Verify with the installed Qwen CUDA
+  path and model-free regressions; do not imply Llama hardware acceptance.
+- S33aa evidence: the fresh CUDA-targeted `main.mojo` build passed. An
+  installed Qwen3-0.6B Q4_K_M real-PTY smoke passed empty `/transcript`, a
+  committed user turn, external SIGINT returning to chat with restored
+  alternate screen, and unchanged `/history`. The model-free history, pager,
+  transcript-window and key units passed. Rebuilt viewer and `/edit` binaries
+  passed their real-PTY suites. Redirected native CUDA chat completed its
+  compose/history flow, refused `/transcript` without ANSI, and exited with
+  its one committed turn intact. No new model was downloaded.
+- S33aa remaining gate: the Llama/Stheno GGUF fixture is zero bytes, so a
+  Llama physical-UI pass still requires a valid preinstalled model. Exact
+  grapheme/display cells, broader terminal-emulator coverage and independent
+  user trials remain open; parent S33 remains partial.
+- S33ab contract: extend installed-model PTY acceptance for `/transcript` to
+  a committed mixed-script turn at 24x8, forward/back paging, and idle
+  resize to 80x24 without duplicate or missing rows. Verify the viewer's
+  screen/termios restoration and unchanged `/history` after exit. Run with
+  preinstalled Qwen and Gemma artifacts only; keep model downloads, Llama
+  physical acceptance, exact grapheme cells and user usability trials out
+  of this bounded check. Acceptance: rebuild CUDA `main.mojo` for `sm_89`,
+  run `scripts/test_chat_transcript_cuda_pty.py --extended` against each
+  installed model, and rerun model-free pager/viewer regressions.
+- S33ab evidence: a fresh `.pixi` CUDA-targeted `main.mojo --target-accelerator
+  sm_89` build passed. The extended real-PTY harness passed with the
+  preinstalled Qwen3-0.6B Q4_K_M and Gemma 4 E2B Q4_K_M artifacts. At 24x8,
+  each run paged through a 96-character CJK user turn with exactly 96 CJK
+  scalars before its assistant header, reached the end, moved back, redrew
+  after idle resize to 80x24, restored termios/paste/cursor/screen on exit,
+  and left both committed turns visible in `/history`. Both runs also passed
+  the existing empty-view and external-SIGINT checks. Model-free transcript
+  window and pager units plus rebuilt viewer real-PTY suite passed. No model
+  download or new model bytes were used.
+- S33ab remaining gate: this validates one WSL PTY and two installed model
+  profiles, not all terminal emulators or Llama physical UI. CJK scalar
+  continuity is not exact grapheme-cluster/display-cell correctness, and
+  independent user usability trials remain open. Parent S33 remains partial.
+- S33ac contract: in `cli/cursor_draft.mojo`, make Left/Right and
+  Backspace/Delete atomic for a base scalar followed by combining marks,
+  variation selectors or emoji skin-tone modifiers. Keep the 64 KiB/128-line
+  limits, UTF-8 byte offsets and existing scalar behavior for unmarked text.
+  Test both directions, insertion before a trailing mark, and PTY editor
+  deletion, without claiming full UAX #29 grapheme segmentation (ZWJ/flags)
+  or exact terminal display cells. Acceptance: model-free cursor unit,
+  rebuilt `/edit` real-PTY suite, and fresh CUDA-targeted `main.mojo` build.
+- S33ac evidence: `tests/test_cursor_draft.mojo` passed for common accent,
+  variation-selector and skin-tone movement/deletion, insertion before a
+  trailing mark, unchanged ASCII/CJK boundaries and capacity limits. A
+  pre-commit audit caught the newline boundary; tests now show a mark after
+  a hard line break stays separate, including when the break is inserted
+  before it. The rebuilt model-free `/edit` real-PTY suite passed both
+  Delete and Backspace for all three glyph shapes, plus existing paste,
+  resize, cancellation and restoration cases. The editor-row unit, fresh
+  `.pixi` CUDA-targeted `main.mojo` build, and installed-Qwen CUDA `/edit`
+  PTY smoke passed. No model bytes or generation policy changed.
+- S33ac remaining gate: this is a deliberately bounded trailing-mark rule,
+  not full Unicode grapheme segmentation. ZWJ emoji, regional flags, other
+  script-specific clusters and exact display-cell measurement remain open.
+  Llama physical UI, broader terminals and independent usability trials also
+  remain open; parent S33 is partial.
+- S33ad contract: extend the bounded `CursorDraft` movement/deletion rule to
+  common pictographic emoji joined by U+200D. A family or skin-tone-plus-ZWJ
+  sequence must move and erase as one visible unit in both directions;
+  insertion before an existing join must not leave the cursor inside it.
+  ASCII with a joiner, hard line breaks, and unjoined scalars must retain
+  their prior behavior. This is not a complete UAX #29 implementation or
+  exact display-cell claim. Acceptance: model-free cursor and editor-row
+  units, rebuilt `/edit` PTY suite with ZWJ cases, fresh CUDA-targeted build
+  and installed-model `/edit` PTY smoke. Do not download model bytes.
+- S33ad evidence: `tests/test_cursor_draft.mojo` passed family-emoji and
+  skin-tone-plus-ZWJ atomic movement, Backspace and Delete, plus insertion
+  both before an existing emoji join and of a joiner between emoji bases.
+  ASCII with U+200D, newline-separated emoji, trailing marks and capacity
+  limits retained their stated behavior. The rebuilt `/edit` real-PTY suite
+  passed Delete and Backspace on family and skin-tone joined glyphs alongside
+  its earlier cases. The editor-row unit, fresh CUDA-targeted `main.mojo`
+  build, and installed Qwen3-0.6B CUDA `/edit` PTY smoke passed. No model
+  download or generation-policy change occurred.
+- S33ad remaining gate: this only recognizes common pictographic ranges
+  joined by U+200D, not full UAX #29 segmentation. Regional-indicator flags,
+  script-specific clusters and exact terminal display cells remain open.
+  The zero-byte Llama fixture, broader terminal-emulator coverage and
+  independent user trials keep parent S33 partial.
+- S33ae contract: make plain regional-indicator flag pairs atomic in
+  `CursorDraft`, pairing from the start of each contiguous RI run. A flag
+  moves and deletes in one step, two flags remain distinct, and an odd RI
+  tail remains one scalar. Insertion at a pair boundary must not strand the
+  cursor inside a newly formed pair. Exclude RI code points from the bounded
+  pictographic-ZWJ classifier; preserve ASCII, newline and existing emoji
+  behavior. This is not full Unicode segmentation or a display-width claim.
+  Acceptance: cursor unit, real-PTY `/edit` flags, editor-row unit, fresh
+  CUDA build and installed-model `/edit` PTY smoke.
+- S33ae evidence: `tests/test_cursor_draft.mojo` passed a single flag,
+  two adjacent flags, an odd RI tail, insertion before an existing pair,
+  and an RI-ZWJ-RI sequence that must remain separate. The rebuilt
+  model-free `/edit` real-PTY suite passed flag Delete/Backspace along with
+  its existing Unicode, paste, resize and restoration cases; editor-row
+  unit passed. A fresh `.pixi` CUDA-targeted `main.mojo` build and installed
+  Qwen3-0.6B `/edit` PTY smoke passed. No model was downloaded or changed.
+- S33ae remaining gate: only plain RI runs are paired; RI with variation
+  selectors and complete UAX #29 behavior are not claimed. Exact terminal
+  display-cell width, Llama physical UI, broader emulator coverage and
+  independent user trials remain open; parent S33 remains partial.
+- S33af contract: extract the bounded UTF-8 scalar and cluster-boundary
+  helpers from `cli/cursor_draft.mojo` into a pure `cli/unicode_clusters.mojo`
+  owner so editor state and future read-only presentation can share one
+  policy. Keep `CursorDraft` behavior, limits and public API unchanged; the
+  helper must not import terminal I/O, model code, or persistence. Add a
+  focused model-free helper unit, then rerun cursor, editor-view, real-PTY
+  `/edit`, native CUDA build and installed-model `/edit` smoke. This is a
+  behavior-preserving extraction, not yet display-width implementation.
+- S33af evidence: the new `tests/test_unicode_clusters.mojo` passed scalar
+  byte boundaries, combining/hard-break, joined-emoji and RI classification.
+  Existing cursor and editor-row units passed unchanged. A rebuilt `/edit`
+  binary passed the real-PTY suite, including all prior Unicode clusters,
+  paste, resize and restoration cases. Fresh `.pixi` CUDA-targeted
+  `main.mojo` build and installed Qwen3-0.6B CUDA `/edit` PTY smoke passed.
+  `cli/unicode_clusters.mojo` imports no terminal, model or persistence code;
+  `CursorDraft` now imports it. No model bytes or generation policy changed.
+- S33af remaining gate: terminal presentation still uses its existing
+  scalar sanitizer and conservative two-cell charge; this extraction alone
+  does not change rendering or prove exact display-cell width. Full Unicode
+  segmentation, Llama physical UI and user trials remain open; parent S33
+  remains partial.
+- S33ag contract: use the shared bounded cluster rules in
+  `cli/terminal_view.mojo` so common base-plus-mark, pictographic U+200D and
+  plain RI flag sequences are one sanitized preview atom. Charge Latin plus
+  trailing marks one cell, and continue charging CJK/emoji clusters two;
+  preserve the existing control/bidi replacement and malformed UTF-8
+  fallback. No preview, editor viewport or transcript row may split one of
+  those recognized clusters. Verify focused atom/row tests, history and
+  transcript-window units, editor and transcript real-PTY suites, and a
+  fresh CUDA build. This is bounded cluster-aware layout, not complete
+  Unicode grapheme segmentation or exact width for all terminals.
+- S33ag evidence: `tests/test_terminal_cluster_view.mojo` passed Latin/CJK
+  marks, joined pictographs, plain RI flags, ASCII keycaps and standalone
+  control/bidi replacement. History, chronological transcript-window,
+  editor-row, transcript-frame and cursor-state units passed. Updated
+  history-page expectations reflect the joined shield emoji's new two-cell
+  charge; transcript continuation and editor clipping tests showed no split
+  in the recognized clusters. Rebuilt editor and transcript-viewer binaries
+  passed their real-PTY navigation, paste, resize and terminal-restoration
+  suites. A fresh `.pixi` `main.mojo` CUDA build for `sm_89` passed. The
+  original scalar sanitizer remains the fallback for invalid UTF-8 and
+  standalone unsafe formatting; no model download or generation policy
+  changed.
+- S33ag remaining gate: this is not a full UAX #29 grapheme algorithm or an
+  exact `wcwidth`/terminal-emulator measurement. The PTY suites use model-free
+  fixtures, not a fresh installed-model Unicode UI run; no Llama physical UI
+  or independent user trial was performed. Parent S33 stays partial.
+- S33ah contract: exercise the new bounded preview atoms through installed
+  Qwen CUDA chat in a real 24x8 PTY without fetching model bytes. Commit a
+  prompt with repeated Latin accents, pictographic U+200D families and RI
+  flags, page `/transcript` to its end, and prove each full cluster appears
+  exactly once before the assistant heading. Verify exit restores screen and
+  termios and `/history` still sees the committed turn. Rerun the relevant
+  model-free transcript and editor units. This is one host/PTY acceptance,
+  not full terminal-emulator or Unicode coverage.
+- S33ah evidence: a fresh `.pixi` CUDA `main.mojo` build for `sm_89` and
+  `scripts/test_chat_transcript_cuda_pty.py --clusters --model
+  .aesir/models/Qwen3-0.6B-Q4_K_M.gguf` passed on the installed Qwen model.
+  At 24x8, twelve full accent, family-emoji and flag clusters each appeared
+  exactly once across multiple transcript pages before the assistant header.
+  Exit restored alternate screen/paste/cursor/termios and `/history` still
+  showed the committed turn. The focused atom, transcript-window and
+  editor-row model-free units passed again. No model bytes were fetched.
+- S33ah remaining gate: this is one WSL PTY and one preinstalled Qwen model,
+  not a Gemma/Llama Unicode-cluster physical pass, other terminal emulators,
+  exact terminal-cell measurement, full Unicode segmentation or independent
+  user usability trials. Parent S33 remains partial.
+- S33ai contract: run the same committed-turn accent, pictographic-join and
+  RI flag `/transcript` PTY acceptance against the already installed Gemma 4
+  E2B GGUF on a fresh CUDA build. Confirm each whole cluster's count across
+  narrow paging, screen/termios restoration and unchanged committed history;
+  record any model-specific divergence without modifying model bytes. This
+  closes only the second installed-model profile, not the remaining parent
+  S33 hardware, terminal-emulator or human-usability gates.
+- S33ai evidence: a fresh `.pixi` CUDA `main.mojo` build for `sm_89` and
+  `scripts/test_chat_transcript_cuda_pty.py --clusters --model
+  .aesir/models/gemma-4-E2B-it-Q4_K_M.gguf` passed with the already installed
+  Gemma 4 E2B model. Its 24x8 transcript paged twelve full accent, family
+  emoji and RI-flag clusters without loss or duplication, then restored
+  screen, paste/cursor state and termios; `/history` retained the committed
+  turn. No model file or generation policy changed.
+- S33ai remaining gate: Qwen and Gemma now have this one-PTY Unicode-cluster
+  acceptance, but the local Llama/Stheno fixture remains zero bytes. Other
+  terminal emulators, exact display-cell measurement, full Unicode
+  segmentation and independent user trials remain unverified. Parent S33
+  stays partial; S34/S35 retain their S33 prerequisite.
+- S33aj contract: reject a read-only transcript continuation offset that
+  starts inside one of the bounded preview clusters, even if it is a valid
+  UTF-8 scalar boundary. Check trailing marks, pictographic joins and the
+  second RI of each plain flag; keep generated continuation points, exact
+  byte offsets, invalid-scalar rejection and bounded viewport behavior.
+  Verify focused cursor and transcript-frame units, rebuilt viewer real-PTY
+  navigation and a fresh CUDA build. This guards the public window primitive,
+  not arbitrary full-UAX grapheme offsets or a terminal-cell measurement.
+- S33aj evidence: `tests/test_transcript_window.mojo` rejected valid-scalar
+  byte offsets inside an accent, a skin-tone pictograph, both halves of a
+  pictographic U+200D join and the second RI of each plain flag, for both
+  user and assistant text. It accepted normal boundaries, a standalone ASCII
+  joiner and a generated continuation in a 13-flag run. History, preview-atom
+  and transcript-frame units passed. A rebuilt transcript viewer passed its
+  real-PTY navigation/paste/resize/restoration suite, and a fresh `.pixi`
+  CUDA `main.mojo` build for `sm_89` passed. `cli/INTERFACE.md` now states
+  the caller-supplied cursor invariant. No model file or generation policy
+  changed.
+- S33aj remaining gate: the guard recognizes only the bounded preview-atom
+  policy, not full UAX #29. RI-run parity validation scans backward from a
+  supplied cursor; pathological long-RI paging throughput was not measured.
+  Llama physical UI, other terminal emulators, exact display cells and
+  independent user trials remain open. Parent S33 stays partial.
+- S33ak contract: exercise transcript continuation at the 1 MiB assistant
+  bound with a contiguous regional-indicator run. Measure early and late
+  valid flag cursors, reject an interior pair cursor, and ensure viewport
+  rows and continuation bytes remain correct. If backward parity detection
+  proves materially slow, tighten that pure helper without changing paired
+  flag, odd-tail or cursor semantics. Rerun helper, cursor, transcript, pager
+  and real-PTY viewer regressions plus a fresh CUDA build. Record observed
+  timings as host-local evidence, not a portable performance guarantee.
+- S33ak evidence: the new compiled `tests/test_transcript_ri_scale.mojo`
+  used a 1,048,576-byte assistant turn of contiguous flag pairs. Early,
+  midpoint and final valid cursors returned whole rows at exact byte
+  offsets; the final pair's interior cursor was rejected. One WSL run
+  measured those four operations at 0/1/2/2 ms respectively with the
+  monotonic millisecond clock, so no helper rewrite was warranted. Pure
+  cluster, cursor, transcript-window, pager and history units passed. A
+  rebuilt viewer passed its real-PTY navigation/paste/resize/restoration
+  suite, and a fresh `.pixi` CUDA `main.mojo` build for `sm_89` passed.
+- S33ak remaining gate: these are single-process, single-host millisecond
+  observations, not a p95 or whole-transcript paging benchmark. Complete
+  Unicode segmentation, exact display cells, Llama physical UI, other
+  terminal emulators and independent user trials remain open; parent S33
+  stays partial.

@@ -1,5 +1,13 @@
 # Native hardware and runtime controls
 
+> Backend note (A-028 target-flag audit): the build recipes in this
+> document pin `--target-accelerator sm_89`, the NVIDIA CUDA compile
+> target of the hosts they were written and exercised on. On the Z13
+> campaign host (AMD Radeon 8060S), substitute the AMD ROCm target
+> `gfx1151` in the same position, or use the named entries in
+> `scripts/build_matrix.sh`. The target is a compile-time architecture
+> only; it does not by itself establish accelerator execution.
+
 The runtime-expansion work connects the heterogeneous proposal to the existing
 native model sessions. This is a single-device implementation, not completion
 of the proposed AMD/Metal/NPU/multi-device backend matrix.
@@ -122,6 +130,44 @@ and chooses the corresponding defaults. Model-specific shapes and tokenizers
 still have to pass admission. Unsupported GGUFs do not become supported merely
 because their architecture string says `llama`.
 
+## Copy-path verdict (A-025)
+
+Measured on the Z13 (Radeon 8060S, gfx1151) on 2026-11-12 with a HIPRTC
+sum kernel verifying every buffer it read (full numbers and method:
+`hidden_files/A025_LEDGER.md`; medians of 7 reps after warmup):
+
+| Path | 1 MiB | 16 MiB | 64 MiB |
+| --- | --- | --- | --- |
+| Pinned staging end to end (pageable -> pinned `memcpy` -> `hipMemcpy` -> device) | 25.8 GB/s | 22.3 GB/s | 16.2 GB/s |
+| `hipMemcpy` alone, pinned -> device | 39.4 GB/s | 62.4 GB/s | 82.0 GB/s |
+| `hipMemcpy` alone, pageable -> device (no staging buffer) | 40.3 GB/s | 77.4 GB/s | 80.8 GB/s |
+| End to end, host bytes -> GPU read complete: staged | 12.9 GB/s | 20.4 GB/s | 13.7 GB/s |
+| End to end, host bytes -> GPU read complete: managed direct | 12.8 GB/s | 21.6 GB/s | 25.0 GB/s |
+| End to end, host bytes -> GPU read complete: pinned zero-copy | 12.7 GB/s | 21.3 GB/s | 22.7 GB/s |
+
+At 256 MiB the GPU reads unified buffers in place at 200.3 GB/s
+(managed) and 176.7 GB/s (pinned zero-copy) with no copy call in the
+path (the A-008 probe, re-run in the same session). The staged path is
+the slowest route at every size: the staging `memcpy` serializes a
+single-threaded host pass in front of a copy that itself never beats
+direct access, and it leaves a second resident copy behind.
+
+Verdict: on this unified-memory machine the engine stages nothing.
+Weights arrive by mmap and HIP host registration (A-020), the KV cache
+and shared buffers live in the managed zero-copy allocator (A-019,
+A-021), Vulkan uses host-visible coherent mappings, and the Vulkan and
+zero-copy shims resolve no copy entry point at all. The HIP `memcpy`
+entry points remain only as measured capability surface for device
+buffers and tests; no production Z13 path routes through them.
+
+The one staged copy left in the tree is the CUDA upload described
+above (one pinned chunk, capped at 64 MiB, synchronized before reuse).
+It is justified, and it is not a Z13 path: a discrete CUDA device
+cannot read pageable host memory directly, the MAX host-buffer API
+enqueues copies out of pinned memory, and the uploader refuses any
+non-CUDA context, so it can never run on this machine. Removing it
+would remove the discrete-GPU upload, not a staging inefficiency.
+
 ## Model aliases and favorites
 
 Aliases and favorites live beside the catalog in `.aesir/models/preferences.v1`
@@ -197,7 +243,52 @@ point identity is not promised.
 
 Interactive commands run between turns:
 
+- `/compose`: enter a bounded line-mode multiline draft. Each Enter adds a
+  line, including blank lines. `/send` submits a nonempty draft, `/undo`
+  removes the last line, and `/cancel` discards it; use `//` to enter a line
+  beginning with a composer command (for example `//send`). EOF or Ctrl+C
+  discards the draft without generating a turn. The limit is 128 lines and
+  64 KiB including newlines. The draft is not saved or logged until sent;
+  this is not a full-screen cursor editor.
+- `/edit`: opt-in interactive terminal editor. Enter submits a nonempty draft;
+  Ctrl+J adds a line; Left/Right, Home/End, Backspace and Delete edit at UTF-8
+  scalar boundaries, grouping common combining marks, variation selectors
+  skin-tone modifiers and common pictographic U+200D joins with their base;
+  regional indicators are paired into flags for movement and deletion. Esc or
+  Ctrl+C discards the draft. Bracketed paste keeps
+  pasted newlines and command-like text literal, rejecting the whole paste
+  beyond 64 KiB or 128 lines. The screen and terminal mode are restored on
+  submission, cancellation and errors. It requires TTY stdin and stdout;
+  redirected scripts should use `/compose`. Display-cell placement for
+  grapheme clusters and transcript scrollback remain limited. The editor
+  requires at least 24 columns by eight rows; shrinking below that minimum
+  cancels the draft on the next edit or idle size check and returns to the chat
+  prompt. Idle size checks use a 250 ms poll; unchanged size does not redraw.
+  If your terminal ignores bracketed-paste mode and pasted newlines submit
+  early, use `/compose` for multiline text. Literal paste-end escape bytes
+  (ESC[201~) cannot be represented inside one bracketed paste.
+- `/transcript`: interactive, read-only chronological view of completed turns.
+  Press `n` or Down for the next page, `p` or Up for the previous page, and
+  `q`, Escape or Ctrl+C to return to chat. At most 128 prior page starts are
+  retained; resize preserves the current continuation point but clears old
+  back-pages. Pasted keys do not navigate. It requires a TTY of at least
+  24 columns by eight rows and never changes conversation or model state.
+  Use `/history` or `/export` for noninteractive access and exact full text.
 - `/show`: context usage, sampling policy, timeout and reset-required state.
+- `/history [page]`: list five completed turns per page, newest first. Page 1
+  is the default; page numbers outside the history are rejected. This does
+  not change model state.
+- `/turn N [page]`: read a completed turn in bounded pages, with page 1 as the
+  default. Each page shows one row of user and assistant text; the header
+  reports the final page, and an out-of-range page is rejected. The page
+  number is shared between the two speakers; a shorter side becomes blank
+  after its final page. Terminal
+  controls are replaced and valid Unicode is preserved; use
+  `/export <new-markdown>` for exact, untruncated prose. Select visible text in
+  the terminal to copy it;
+  Aesir does not read or write the system clipboard. Previews conservatively
+  charge up to two terminal cells per non-ASCII scalar, so long mixed-script
+  text may truncate earlier than the terminal strictly requires.
 - `/set <setting> <value>`: update temperature, top-k, top-p, min-p,
   repeat-penalty, seed or timeout-ms. Use names without `--`. Changing the seed resets the
   draw sequence; changing other settings preserves it.
@@ -220,7 +311,8 @@ Interactive commands run between turns:
   and sampling settings before resetting and replaying exact tokens into GPU KV.
   The loader never reconstructs model state by retokenizing exported prose.
 - `/export <new-markdown>`: exclusively publish a readable Markdown copy of the
-  current user and assistant turns. It is not a restorable snapshot.
+  current user and assistant turns. The new file is owner-private; an existing
+  path is never overwritten. It is not a restorable snapshot.
 - `/help` and `/bye`: show controls or exit.
 
 To organize explicit `/save` snapshots by a human name, use the separate named

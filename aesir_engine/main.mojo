@@ -1,5 +1,12 @@
 # main.mojo
 # Entry point for Project Aesir / Ollama CLI Engine
+#
+# The canonical command line is the general CLI (cli.commands): catalog,
+# single-shot run (CPU GGUF, native CUDA, or Hailo-10H via --model-path),
+# chat, serve, and the terminal home. The Hailo-only command module
+# (cli.hailo_commands) remains in the tree for Hailo hosts; the direct
+# Hailo GenAI session is reached from this CLI through
+# `run --accel hailo10h --model-path <model.hef>`.
 
 from std.sys import argv
 from cli.commands import dispatch_command, print_general_help

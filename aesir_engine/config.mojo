@@ -46,8 +46,8 @@ struct AesirConfig:
     in particular, hardware and experimental values do not activate execution.
     """
 
-    var acceleration_backend: String  # "auto", "cuda", "metal", "intel", "amd", "npu", "cpu", "max"
-    var target_npu: String  # "auto", "hailo10", "hailo8", "hexagon", "ane", "intel_npu", "arm_neon"
+    var acceleration_backend: String  # includes explicit "hailo10h" direct GenAI backend
+    var target_npu: String  # "auto", "hailo10", "hailo8", "hexagon", "ane", "intel_npu", "arm_neon", "xdna"
     var skaldbrodir_enabled: Bool  # Doom Loop Annihilation Protocol
     var thinking_enabled: Bool  # Thought token generation & suppression toggle
     var cia_enabled: Bool  # Cognitive Inference Architecture (Episodic Computation Memory)
@@ -400,7 +400,8 @@ struct ConfigJSONParser:
             if (
                 value != "auto" and value != "cpu" and value != "cuda"
                 and value != "metal" and value != "intel" and value != "amd"
-                and value != "npu" and value != "max"
+                and value != "npu" and value != "hailo10h" and value != "max"
+                and value != "vulkan" and value != "hip"
             ):
                 raise Error("invalid acceleration_backend: " + value)
             self.config.acceleration_backend = value
@@ -409,7 +410,7 @@ struct ConfigJSONParser:
             if (
                 value != "auto" and value != "hailo10" and value != "hailo8"
                 and value != "hexagon" and value != "ane"
-                and value != "intel_npu" and value != "arm_neon"
+                and value != "intel_npu" and value != "arm_neon" and value != "xdna"
             ):
                 raise Error("invalid target_npu: " + value)
             self.config.target_npu = value

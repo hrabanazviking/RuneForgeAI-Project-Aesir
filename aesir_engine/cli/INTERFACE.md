@@ -38,14 +38,124 @@ does not become a resident inference server. Ctrl+C cancels menu input, and
 EOF/quit exits. Child cancellation follows that child's existing policy.
 Model imports and preference repair application are never implicit menu actions.
 
+The installed-model chat chooser uses a bounded ten-entry page. Its numeric
+IDs stay stable across `n`/`p` page navigation and terminal resize; `?` shows
+selection help, `q`/EOF/Ctrl+C cancels, and blank Enter selects the first
+entry on the visible page (the first favorite-first entry on page one). The
+current terminal width is read on each page; narrow
+views clip ASCII catalog names with `...` but retain the unique numeric ID.
+Untrusted quantization metadata is reduced to a safe ASCII label before display.
+`aesir show <name:tag>` provides full metadata. This chooser does not hash
+model bytes or start a GPU session until a choice is made. It is not yet the
+full S33 transcript/editor/navigation surface.
+
 ## Native CUDA chat controls
 
 `cli/sampling.mojo` maps native sampling flags and re-exports core value
-validation for interactive settings. `cuda_chat.mojo` owns `/help`, `/show`, `/clear`, `/new`, `/save`,
-`/load`, `/export`, `/set` and `/bye`,
+validation for interactive settings. `cuda_chat.mojo` owns `/help`, `/show`,
+`/history [page]`, `/turn N`, `/clear`, `/new`, `/save`, `/load`, `/export`,
+`/set`, `/compose`, `/edit`, `/transcript` and `/bye`,
 reports successful state changes and rejections to the durable transcript,
 and treats prompt-file lines literally. The core owns sampler/KV state.
 CLI syntax, defaults and limitations are in `docs/NATIVE_RUNTIME.md`.
+
+`cli/chat_history.mojo` is read-only presentation over committed turns. The
+newest-first history has five turns per page; `/turn N [page]` walks a numbered
+turn one bounded row per speaker at a time. Page numbers start at 1 and the
+header reports the final page; `/export FILE` remains the exact full-text path.
+The same owner now has a pure chronological transcript-window primitive that
+returns a bounded set of rows and a continuation cursor across speakers and
+turns. Caller-supplied cursors must start at a sanitized preview-atom boundary;
+the window rejects offsets inside the recognized accent, pictographic-join
+or plain-flag clusters as well as inside a UTF-8 scalar.
+`terminal_transcript_view.mojo` builds fixed-height, width-bounded
+frames and a 128-page back-history over that primitive; resize retains the
+current cursor and drops old page geometry. `chat_transcript_viewer.mojo`
+connects that pager to the existing raw-key reader and alternate-screen lease
+in a model-free interactive loop. It accepts `n`/down for next, `p`/up for
+previous, and `q`/Escape/Ctrl+C for exit; bracketed paste is inert. It checks
+the 24x8 minimum before entering raw mode and closes on an undersized resize.
+The CUDA chat loops expose the read-only viewer as `/transcript` between
+turns; it is not a replacement for `/history` or `/export`.
+
+Views replace terminal control characters,
+preserve valid Unicode text, and point to `/export FILE` for complete readable
+content. History, turn detail and help explain terminal text selection as the
+copy path; the app does not access the system clipboard. Footer hints are
+bounded for 24-, 50- and 80-column terminals. Views neither retokenize nor
+alter sampler/KV/conversation state.
+The terminal width and sanitized preview-atom helpers are shared with the
+model chooser and draft-frame generator. Common base-plus-mark, pictographic
+U+200D and plain RI flag sequences remain intact through clipping and paging.
+Latin-plus-mark atoms cost one cell; CJK, emoji and flags cost two, with ASCII
+keycaps charged two. Malformed UTF-8 and standalone controls/formatting retain
+their fail-closed replacement. Previews reserve ellipsis width; long turn
+details fit one terminal row per speaker. These bounded rules are not full
+Unicode grapheme segmentation or exact width across terminals.
+
+`cli/chat_compose.mojo` owns only an interactive, line-mode draft (128 lines,
+64 KiB including newlines). `/send` submits, `/undo` removes one line,
+`/cancel`, EOF and interrupt discard the unsubmitted draft. `//` escapes a
+composer command. A submitted draft is always prompt text, even if its first
+line starts with `/`; it is never reinterpreted as a session command.
+
+`cli/terminal_input.mojo` owns a scoped Linux raw-mode lease for the opt-in
+`/edit` cursor editor. It requires TTY stdin and stdout, snapshots the original
+termios state, and restores it explicitly or during scope teardown. It does
+not own prompts, conversations, signals or model state. `/compose` remains
+line-mode, including in a PTY. The editor flushes queued raw draft bytes on
+cancellation before returning to cooked chat input.
+`cli/unicode_clusters.mojo` owns pure UTF-8 scalar and bounded cluster
+classification (trailing marks, common pictographic joins and plain RI
+pairs). It has no terminal, model or persistence dependency; draft state and
+read-only presentation depend on it, not the other way around.
+`cli/cursor_draft.mojo` owns a separate, model-free UTF-8 draft with a byte
+cursor that groups bases with common trailing combining marks, variation
+selectors, emoji skin-tone modifiers and common pictographic U+200D joins for
+movement/deletion. It pairs plain regional indicators from the start of each
+contiguous run for flag movement/deletion. The draft keeps the same 64 KiB and
+128-line limits as `/compose`; it does not decode keys or render a
+terminal view. `/edit` uses these primitives only after an explicit command.
+This is not full UAX #29 segmentation; script-specific clusters and exact
+display-cell width still need separate acceptance.
+`cli/terminal_keys.mojo` classifies incremental raw bytes into basic text-byte,
+editing, navigation and control events. It bounds and drains unknown CSI
+sequences; its caller must flush incomplete escapes after an idle timeout.
+It does not validate UTF-8 text; the event layer handles bracketed paste.
+`cli/terminal_utf8.mojo` separately assembles text-byte events into complete
+UTF-8 scalars, rejecting malformed encodings, terminal controls and directional
+formatting controls. Its caller must flush partial scalars on non-text events.
+`cli/terminal_events.mojo` polls stdin and the existing optional interrupt
+descriptor, composes the key and UTF-8 decoders, flushes incomplete escapes or
+scalars after bounded idle periods, and emits whole-scalar text/control events.
+Its optional idle timeout is used by `/edit` and the model-free transcript
+viewer for a 250 ms resize check; other callers retain blocking reads and
+unchanged key/paste semantics.
+With bracketed paste enabled by the screen lease, it buffers a paste as one
+validated event, normalizes CRLF, treats pasted newlines as draft content,
+and rejects the whole paste beyond 64 KiB or 128 lines. Raw Ctrl+C still
+cancels; malformed/unsafe control bytes are not inserted. While a bracketed
+paste is active, idle polls do not flush a partial UTF-8 scalar; a split
+scalar can arrive later, and an incomplete one is discarded at paste end.
+Unmarked paste and literal embedded ESC[201~ cannot be disambiguated by this
+terminal protocol.
+Its caller owns the raw-mode lease and cursor/rendering policy. These pieces
+have a model-free PTY harness and are composed by `cli/chat_editor.mojo`.
+`cli/terminal_editor_view.mojo` generates a fixed-height list of safe draft
+rows with a visible inline cursor marker, vertical viewport and horizontal
+context window. `cli/terminal_editor_screen.mojo` owns the alternate-screen
+and physical-cursor lifecycle, re-reads actual PTY dimensions on redraw,
+refuses viewports below 24x8, enables/disables bracketed paste mode, and
+writes only those sanitized rows. The same lease can paint the pager's
+already sanitized fixed-height rows. A
+model-free PTY harness covers Unicode/multiline input, resize and teardown.
+`cli/chat_editor.mojo` returns submitted text to the Gemma/Llama chat loops
+as literal prompt content. Redirected input declines `/edit` without entering
+raw mode; `/compose` is the supported redirected multiline path. Transcript
+scrollback and exact grapheme-cell cursor placement remain open. `/edit`
+refuses a viewport below 24x8 before changing terminal mode; shrink below
+that threshold cancels only the draft and restores chat after its next input
+or idle resize check. Unchanged idle checks do not emit redraw frames.
 
 Interactive `/model <name-or-alias-or-path>` is owned by the outer CUDA-chat
 lifecycle, not either concrete session. It resolves and inspects the target
@@ -538,8 +648,13 @@ Main CLI router. Empty invocation, `help`, `--help`, `version`, configuration
 validation, and the real single-shot `run <model-path> [options] <prompt...>`
 path are implemented. `config [--config <path>]` reads and validates the
 selected schema and prints its normalized representation. Catalog commands are
-restart safe; content-addressed import and verification are implemented. `ps`,
-`stop`, `push`, authenticated pull, resumable parallel pull,
+restart safe; content-addressed import and verification are implemented. `ps`
+reports the one verified live foreground service for a selected model store;
+`stop <exact-model>` sends SIGTERM only through a pidfd whose boot/start
+identity and owner lock still match. The owner-only runtime record lives on a
+Linux-private filesystem, not in a potentially permissive DrvFS catalog.
+Only one foreground service can own a store at a time; neither command is a
+general process manager. `push`, authenticated pull, resumable parallel pull,
 interactive `run`, multi-engine commands, and swarm commands raise stable
 unsupported errors and emit no success output.
 

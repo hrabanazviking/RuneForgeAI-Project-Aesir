@@ -1,0 +1,239 @@
+{
+  "schema": 1,
+  "slice": "A-055",
+  "target_env": "vulkan1.0",
+  "glslang": "Glslang Version: 11:16.4.0",
+  "spirv_val": "SPIRV-Tools v2026.3 unknown hash, 2026-10-03T10:00:00+00:00",
+  "deterministic": true,
+  "kernel_count": 25,
+  "kernels": [
+    {
+      "target_env": "vulkan1.1",
+      "name": "attention_decode",
+      "source": "aesir_engine/shaders/attention_decode.comp",
+      "source_sha256": "5af4325aa2fb34fc2148481ee1118399d90ee1c66559b78cc03f48c421675846",
+      "spv_sha256": "93db734dfb7a76ba4ae68b8b08b18c6812482a0be8fef61cd7d72b9a4875b6cb",
+      "spv_bytes": 7000,
+      "spv_words": 1750,
+      "spirv_version_word": 66304
+    },
+    {
+      "target_env": "vulkan1.1",
+      "name": "attention_decode_strided",
+      "source": "aesir_engine/shaders/attention_decode_strided.comp",
+      "source_sha256": "b4eb02b166813b200edba049e4d3ad013a032b77f0b96240a40dbcbd86812bdf",
+      "spv_sha256": "1c67e94331a42853e3c008eef74f19f7d290a976d1d702ea52f699f410f41d9c",
+      "spv_bytes": 7060,
+      "spv_words": 1765,
+      "spirv_version_word": 66304
+    },
+    {
+      "target_env": "vulkan1.1",
+      "name": "attention_prefill",
+      "source": "aesir_engine/shaders/attention_prefill.comp",
+      "source_sha256": "1a91c5b8bee312f070683989ce390cbdb9e689ecb91529f48797c90eb05fc815",
+      "spv_sha256": "b0e30a35007b468a15f2037ac62003db722cf37fdd8760ea7c132f5b4ef649ea",
+      "spv_bytes": 11016,
+      "spv_words": 2754,
+      "spirv_version_word": 66304
+    },
+    {
+      "name": "elementwise",
+      "source": "aesir_engine/shaders/elementwise.comp",
+      "source_sha256": "0dbaa8b3d172aeb3ca2d97ce306374c29213e8aeb84e5fdd6b53c1c37d073daa",
+      "spv_sha256": "804583081f7299d73d96d78ce565a276f51f64db815e6756d8512860d33170ca",
+      "spv_bytes": 2868,
+      "spv_words": 717,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "embed_gather",
+      "source": "aesir_engine/shaders/embed_gather.comp",
+      "source_sha256": "5865bdf9f5889fee8924d87543541676d26fe0cbd5ed0f65c4330b82fbfa8953",
+      "spv_sha256": "01fa2ff6777bacebff8e8ac794fec71a799b7102cc47878675c5fcc80cbada21",
+      "spv_bytes": 1496,
+      "spv_words": 374,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "gemm_f32",
+      "source": "aesir_engine/shaders/gemm_f32.comp",
+      "source_sha256": "8c9146e2525d2b9452c7d6e5ac2729d89b177ec0f7a883b902d1d708e23d4b4f",
+      "spv_sha256": "4b219a0e3d474d98f724543c020546f2b5bae45045c1a7ecc6281108b4dc36ae",
+      "spv_bytes": 3780,
+      "spv_words": 945,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "gemv_f32",
+      "source": "aesir_engine/shaders/gemv_f32.comp",
+      "source_sha256": "6ee74b44d75b399dfe2f7ed33e3e4687b8d3e1055d04145449feec6524f80c75",
+      "spv_sha256": "658061666ecb1c85a9b8d2d5d7a4804ad0c47eb2c6648b92d251fad26c6e907b",
+      "spv_bytes": 2224,
+      "spv_words": 556,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "iq1_s_gemv",
+      "source": "aesir_engine/shaders/iq1_s_gemv.comp",
+      "source_sha256": "425b409fb4019702df7563f4811710dad9fa48b7202449a221834b1bf5c805e4",
+      "spv_sha256": "9f61dde4a19aee8d3bf65896fa63ab6df2cbfc9928cfbb10dde44f746453b2ae",
+      "spv_bytes": 8216,
+      "spv_words": 2054,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "iq2_xxs_gemv",
+      "source": "aesir_engine/shaders/iq2_xxs_gemv.comp",
+      "source_sha256": "621817b180b3a8da25636dbd822018b649cbfc3792843ad0d320e28afd25125c",
+      "spv_sha256": "d283ae140a143ef8bfdec76b36f4525ee215f8e8196d43ac761f14bee2cda4b0",
+      "spv_bytes": 9356,
+      "spv_words": 2339,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "iq3_xxs_gemv",
+      "source": "aesir_engine/shaders/iq3_xxs_gemv.comp",
+      "source_sha256": "d6adfd4faf06a457c33f5fc28cef0d9197e028502593755ebde5fe5a963de5c0",
+      "spv_sha256": "f703d2ff47da795e08a8843de5ecfee0e402ec4a01a105271ad8e5a71c5690ab",
+      "spv_bytes": 9544,
+      "spv_words": 2386,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "iq4_nl_gemv",
+      "source": "aesir_engine/shaders/iq4_nl_gemv.comp",
+      "source_sha256": "32e6e2a5d084c4480dd0472a5d973fe3f1d20009266906ae21501850c29c12ef",
+      "spv_sha256": "1b8a4a45182d900456a7e2d9b830c21af97584305d258be564d335e7c6d5b0c0",
+      "spv_bytes": 7864,
+      "spv_words": 1966,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "kv_append",
+      "source": "aesir_engine/shaders/kv_append.comp",
+      "source_sha256": "ed3f2ccaafc50565fcf36773f6626a0b3d7de30f98890f09e4f80b423209c595",
+      "spv_sha256": "82c16b64489d1e6a9b5df39cb80000aa057c8ba77cf8bdfdc9aba7e505377120",
+      "spv_bytes": 2020,
+      "spv_words": 505,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "kv_append_chunk",
+      "source": "aesir_engine/shaders/kv_append_chunk.comp",
+      "source_sha256": "8ed94045e79293e6c9e007a8c6a2560155f9d54b2febfe4a056c6e48a2798d35",
+      "spv_sha256": "92a7fb995536c7c07d9aad10eda3b6b1444978fbc55ea95e5c802bc0cd2bd19e",
+      "spv_bytes": 2388,
+      "spv_words": 597,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "q4k_gemv",
+      "source": "aesir_engine/shaders/q4k_gemv.comp",
+      "source_sha256": "2f221f3e2fbafe3d81a191a54b3db1970a48ab81e2a41583a238963bc8df7cef",
+      "spv_sha256": "8241989c5994d480bce24b3475ad888be340b937f0daa776b1bb6c002e7bfe93",
+      "spv_bytes": 6916,
+      "spv_words": 1729,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "q5_k_gemv",
+      "source": "aesir_engine/shaders/q5_k_gemv.comp",
+      "source_sha256": "fcfa4ad4df123c53ac9329dc06a8ca9198e198580b9705eb153f4c5b15d6f52b",
+      "spv_sha256": "5385b81611037a52c85a62cb779744a5fdde4862ce7f0026b4420f6d8f2fff5e",
+      "spv_bytes": 9156,
+      "spv_words": 2289,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "q6_k_gemv",
+      "source": "aesir_engine/shaders/q6_k_gemv.comp",
+      "source_sha256": "2a029dbf5fe6e94dc3b51bea5682e385c74ae2f53ffe20a138c2a108650a7a25",
+      "spv_sha256": "bf97687308c7e654e68e79949c28af1a7577753e89516f40443f11e6b45af15b",
+      "spv_bytes": 7928,
+      "spv_words": 1982,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "q8_0_gemm",
+      "source": "aesir_engine/shaders/q8_0_gemm.comp",
+      "source_sha256": "f2098ad534059158f0203925cda3ab032daf52eed91cbe275ae010d851ba98e4",
+      "spv_sha256": "4aaadd1f772bb83bb3746d8c2c57e74bc93e605f2502772e3fb7d6f288df6d97",
+      "spv_bytes": 6620,
+      "spv_words": 1655,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "q8_0_gemv",
+      "source": "aesir_engine/shaders/q8_0_gemv.comp",
+      "source_sha256": "6a373408b0ac9a8d9e4025393ebbd2c29dbaec5f5905dc7c14f2bdb5a216c377",
+      "spv_sha256": "26157f71a63a0841a920e51ad6e4e7a8f8b0d399d1d50b65f38f7c991e12bd58",
+      "spv_bytes": 6076,
+      "spv_words": 1519,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "rmsnorm",
+      "source": "aesir_engine/shaders/rmsnorm.comp",
+      "source_sha256": "74a4c2e758f42b70076cc8e7f12d309520f0e1dd8f5370654a12918e99c8030c",
+      "spv_sha256": "b23cb30bc450a41d97e447c608063a7498b5df218ac95c4702a54c1187d3c7ae",
+      "spv_bytes": 3984,
+      "spv_words": 996,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "rope",
+      "source": "aesir_engine/shaders/rope.comp",
+      "source_sha256": "1f63e9790883396df28db0e8123957f826d52b79aca1e02ad7b04dc54121412f",
+      "spv_sha256": "5de79760b84c0ca6bbe0ce773241b5fc6a5e260c1a98e86f560e10665da50768",
+      "spv_bytes": 2880,
+      "spv_words": 720,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "rope_batched",
+      "source": "aesir_engine/shaders/rope_batched.comp",
+      "source_sha256": "eaa2944a5f2a5219d93cbddfa93f47f57a4a9a1b2b1cab3145d18302e167bd3c",
+      "spv_sha256": "67e5cb28f333161fc8b531d288ca50c9fbe191aeb1a0e335b54bddc727597185",
+      "spv_bytes": 3048,
+      "spv_words": 762,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "sampling_greedy",
+      "source": "aesir_engine/shaders/sampling_greedy.comp",
+      "source_sha256": "d6e02a70cbbf49f1330e62e12c102eb110b0ae174ea9a7904371fb1969346146",
+      "spv_sha256": "a381ed5a989591d9854a8384c7d80ce33a9c3f04a075cd5c33cf77d71f1486db",
+      "spv_bytes": 3788,
+      "spv_words": 947,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "sampling_sample",
+      "source": "aesir_engine/shaders/sampling_sample.comp",
+      "source_sha256": "164accb3fa879362f88d84e2c675edd4671efda5304ef8a09ed933cb8d5f4033",
+      "spv_sha256": "b979830ca31206c743a36dc9a433e81348b45140b80b7eb90b156c1c8ca44648",
+      "spv_bytes": 6996,
+      "spv_words": 1749,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "softmax",
+      "source": "aesir_engine/shaders/softmax.comp",
+      "source_sha256": "46e6bf13342793f2af43f6fb419774e9428f9d69231e2dbac65f2d435c474a63",
+      "spv_sha256": "706162baf9e9194a8ea5f3e558bd6bbe00acbce026bd7cd1487b6a95e482c1cc",
+      "spv_bytes": 4552,
+      "spv_words": 1138,
+      "spirv_version_word": 65536
+    },
+    {
+      "name": "vec_add",
+      "source": "aesir_engine/shaders/vec_add.comp",
+      "source_sha256": "e20f7cd84b67a59738253385369ddbb6352388a9c44223001ae80120ec761155",
+      "spv_sha256": "b228710b1f464b3aa810a4d4cb73e67f2325fdf1eabaa2ceb6b2cf73309ce15b",
+      "spv_bytes": 1608,
+      "spv_words": 402,
+      "spirv_version_word": 65536
+    }
+  ]
+}

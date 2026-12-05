@@ -16,22 +16,65 @@ struct PackedTensor(ImplicitlyCopyable, Movable):
     var byte_count: Int
 
 
+@fieldwise_init
+struct PackedBlockGeometry(ImplicitlyCopyable, Movable):
+    var elements: Int
+    var bytes: Int
+
+
+def packed_block_geometry(kind: Int) raises -> PackedBlockGeometry:
+    # GGUF source storage only, never a device precision or packing selector.
+    if kind == 0:
+        return PackedBlockGeometry(1, 4)
+    if kind == 1 or kind == 30:
+        return PackedBlockGeometry(1, 2)
+    if kind == 2:
+        return PackedBlockGeometry(32, 18)
+    if kind == 3:
+        return PackedBlockGeometry(32, 20)
+    if kind == 6:
+        return PackedBlockGeometry(32, 22)
+    if kind == 7:
+        return PackedBlockGeometry(32, 24)
+    if kind == 8:
+        return PackedBlockGeometry(32, 34)
+    if kind == 10:
+        return PackedBlockGeometry(256, 84)
+    if kind == 11:
+        return PackedBlockGeometry(256, 110)
+    if kind == 12:
+        return PackedBlockGeometry(256, 144)
+    if kind == 13:
+        return PackedBlockGeometry(256, 176)
+    if kind == 14:
+        return PackedBlockGeometry(256, 210)
+    if kind == 20:
+        return PackedBlockGeometry(32, 18)
+    if kind == 23:
+        return PackedBlockGeometry(256, 136)
+    raise Error("Packed GGUF: unsupported tensor type " + String(kind))
+
+
 def packed_row_bytes(kind: Int, columns: Int) raises -> Int:
     if columns <= 0 or columns > 1048576:
         raise Error("Packed GGUF: invalid row width")
-    if kind == 0:
-        return columns * 4
-    if kind == 1 or kind == 30:
-        return columns * 2
+    if kind == 0 or kind == 1 or kind == 30:
+        return columns * packed_block_geometry(kind).bytes
+    if kind == 2 or kind == 3 or kind == 6 or kind == 7:
+        if columns % 32 != 0:
+            raise Error("Packed GGUF: classic Q4/Q5 row is not block aligned")
+        return columns // 32 * packed_block_geometry(kind).bytes
+    if kind == 8:
+        if columns % 32 != 0:
+            raise Error("Packed GGUF: Q8_0 row is not block aligned")
+        return columns // 32 * packed_block_geometry(kind).bytes
+    if kind == 20:
+        if columns % 32 != 0:
+            raise Error("Packed GGUF: IQ4_NL row is not block aligned")
+        return columns // 32 * packed_block_geometry(kind).bytes
     if columns % 256 != 0:
         raise Error("Packed GGUF: K-quant row is not block aligned")
-    if kind == 12:
-        return columns // 256 * 144
-    if kind == 13:
-        return columns // 256 * 176
-    if kind == 14:
-        return columns // 256 * 210
-    raise Error("Packed GGUF: unsupported tensor type " + String(kind))
+    return columns // 256 * packed_block_geometry(kind).bytes
 
 
 struct PackedGGUF:
@@ -39,6 +82,7 @@ struct PackedGGUF:
     var fields: Dict[String, Int]
     var field_types: Dict[String, Int]
     var tensors: Dict[String, PackedTensor]
+    var tensor_shapes: Dict[String, List[Int]]
     var data_offset: Int
 
     def __init__(out self, path: String) raises:
@@ -46,9 +90,24 @@ struct PackedGGUF:
         self.fields = Dict[String, Int]()
         self.field_types = Dict[String, Int]()
         self.tensors = Dict[String, PackedTensor]()
+        self.tensor_shapes = Dict[String, List[Int]]()
         self.data_offset = 0
         self.source._open_and_map()
         self.source._parse_header()
+        self._interpret_tables()
+
+    def __init__(out self, label: String, owned_sealed_fd: Int64, source_bytes: Int64) raises:
+        self.source = GGUFSeer(label)
+        self.fields = Dict[String, Int]()
+        self.field_types = Dict[String, Int]()
+        self.tensors = Dict[String, PackedTensor]()
+        self.tensor_shapes = Dict[String, List[Int]]()
+        self.data_offset = 0
+        self.source._adopt_owned_sealed_fd(owned_sealed_fd, source_bytes)
+        self.source._parse_header()
+        self._interpret_tables()
+
+    def _interpret_tables(mut self) raises:
         if self.source.kv_count > 4096 or self.source.tensor_count > 100000:
             raise Error("Packed GGUF: unreasonable table count")
         var cursor = 24
@@ -81,6 +140,10 @@ struct PackedGGUF:
             if dims == 2:
                 rows = Int(self.source._read_u64(cursor))
                 cursor += 8
+            var declared_shape = List[Int]()
+            declared_shape.append(columns)
+            if dims == 2:
+                declared_shape.append(rows)
             var kind = Int(self.source._read_u32(cursor))
             var relative = Int(self.source._read_u64(cursor + 4))
             cursor += 12
@@ -90,6 +153,7 @@ struct PackedGGUF:
             if name in self.tensors:
                 raise Error("Packed GGUF: duplicate tensor " + name)
             self.tensors[name] = PackedTensor(relative, columns, rows, kind, byte_count)
+            self.tensor_shapes[name] = declared_shape^
             names.append(name)
         self.data_offset = (cursor + alignment - 1) // alignment * alignment
         for name in names:
@@ -104,6 +168,18 @@ struct PackedGGUF:
                 var b = self.tensors[names[j]]
                 if a.offset < b.offset + b.byte_count and b.offset < a.offset + a.byte_count:
                     raise Error("Packed GGUF: overlapping tensors")
+
+    def tensor_shape(self, name: String) raises -> List[Int]:
+        """Copy exact admitted GGUF axes, without inferring rank from row count."""
+        if name not in self.tensors or name not in self.tensor_shapes:
+            raise Error("Packed GGUF: missing source shape " + name)
+        var tensor = self.tensors[name]
+        var shape = self.tensor_shapes[name].copy()
+        if len(shape) < 1 or len(shape) > 2 or shape[0] != tensor.columns or tensor.columns <= 0 or tensor.rows <= 0:
+            raise Error("Packed GGUF: inconsistent source shape " + name)
+        if (len(shape) == 1 and tensor.rows != 1) or (len(shape) == 2 and shape[1] != tensor.rows):
+            raise Error("Packed GGUF: inconsistent source shape " + name)
+        return shape^
 
     def _integer_value(self, key: String, kind: Int, offset: Int) raises -> Int:
         if kind == 4:

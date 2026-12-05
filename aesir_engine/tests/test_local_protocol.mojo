@@ -4,6 +4,8 @@ from cli.native_serve import GenerateRequest, local_response
 from server.local_transport import c_path_bytes
 from server.ollama import OllamaRequest, OllamaModelInfo, ollama_tags, ollama_catalog_tags, ollama_show, ollama_ps, ollama_generate_chunk, ollama_chat_chunk
 from server.openai import OpenAIRequest, OpenAIGate
+from core.tool_use import parse_gemma_zero_arg_call
+from server.service_status import service_liveness, model_readiness
 from core.sampling_config import NativeSamplingConfig
 from cli.sampling import with_sampling_option
 from cli.native_settings import resolve_native_settings, native_config_sampling, load_native_config
@@ -70,6 +72,15 @@ def test_local_json() raises:
     var info = OllamaModelInfo("gemma4-e2b:latest", "sha256:abc", 3106738272, "Q4_K_M", "2026-09-09T00:00:00Z", "FROM gemma", "gemma4", "2B")
     if "gemma4-e2b:latest" not in ollama_tags(info) or "num_ctx 16384" not in ollama_show(info, 16384):
         raise Error("Ollama model response serialization failed")
+    var unresident = ollama_show(info, 0, False)
+    if ('"aesir.loaded":false' not in unresident or
+            '"parameters":""' not in unresident or
+            'aesir.context_length' in unresident):
+        raise Error("Unloaded catalog show invented a resident context")
+    if ('"scope":"process"' not in service_liveness() or
+            '"ready":true' not in model_readiness(True, info.name, info.digest, "gemma4", 512) or
+            '"status":"not_ready"' not in model_readiness(False, info.name, info.digest, "gemma4", 512)):
+        raise Error("Liveness and model readiness were conflated")
     var running = ollama_ps(info, 3323822692, 16384)
     if "\"size_vram\":3323822692" not in running or "\"context_length\":16384" not in running:
         raise Error("Ollama running-model response serialization failed")
@@ -115,6 +126,10 @@ def test_local_http() raises:
         raise Error("Explicit loopback compatibility mode still required authentication")
     if LocalHTTPHead(head, 18435, key).status != 403:
         raise Error("Untrusted Host accepted")
+    var unavailable = local_response(503, model_readiness(False, "m", "d", "gemma4", 512), False,
+                                     "application/json", True)
+    if "HTTP/1.1 503 Service Unavailable" not in unavailable or '"ready":false' not in unavailable:
+        raise Error("Readiness failure lost its stable JSON body")
     var cases: List[String] = ["GET / HTTP/1.0\r\n\r\n", "GET / HTTP/1.1\n\n", "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\n X: folded\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", "GET / HTTP/1.1\r\nX: a\nInjected: b\r\n\r\n"]
     for source in cases:
         var rejected = False
@@ -228,7 +243,94 @@ def main() raises:
     test_local_http_framing()
     test_local_generation_request()
     test_local_path_bounds()
+    test_boolean_json_schema_admission()
+    test_gemma_tool_protocol()
     print("PASS bounded JSON and HTTP rejection")
+
+
+def test_gemma_tool_protocol() raises:
+    var function = String('{"type":"function","function":{"name":"get_time","description":"Return current time","parameters":{}}}')
+    var prefix = String('{"model":"m","messages":[{"role":"user","content":"What time is it?"}],"tools":[')
+    var request = OpenAIRequest(prefix + function + '],"tool_choice":"auto"}')
+    if request.tool_name != "get_time" or request.tool_description != "Return current time":
+        raise Error("Gemma tool declaration was not admitted")
+    var call = parse_gemma_zero_arg_call("<|tool_call>call:get_time{}<tool_call|>", "get_time")
+    if call.name != "get_time" or call.arguments_json != "{}":
+        raise Error("Gemma tool call was not parsed")
+    var wire = OpenAIGate.format_chat_tool_completion("cmpl-1", 1789130000, "m", "call-aesir-1", call.name, call.arguments_json, 5, 6)
+    if ('"id":"call-aesir-1"' not in wire or '"finish_reason":"tool_calls"' not in wire or '"arguments":"{}"' not in wire or '"content":null' not in wire):
+        raise Error("OpenAI tool-call response lost identity or arguments")
+    var bad_calls: List[String] = [
+        "<|tool_call>call:get_time{\"x\":1}<tool_call|>",
+        "<|tool_call>call:other{}<tool_call|>",
+        "prefix<|tool_call>call:get_time{}<tool_call|>",
+        "<|tool_call>call:get_time{}<tool_call|>suffix",
+        "<|tool_call>call:get_time{}",
+        "<|tool_call>call:get_time{}<tool_call|><|tool_call>call:get_time{}<tool_call|>",
+    ]
+    for candidate in bad_calls:
+        var rejected = False
+        try:
+            _ = parse_gemma_zero_arg_call(candidate, "get_time")
+        except:
+            rejected = True
+        if not rejected:
+            raise Error("Malformed Gemma tool call accepted")
+    var bad_requests: List[String] = [
+        prefix + function + ',' + function + ']}',
+        prefix + function + '],"stream":true}',
+        prefix + function + '],"tool_choice":"required"}',
+        prefix + function + '],"response_format":{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"boolean"}}}}',
+        '{"model":"m","prompt":"x","tools":[' + function + ']}',
+        prefix + '{"type":"function","function":{"name":"get_time","description":"x","parameters":{"x":1}}}]}',
+        prefix + '{"type":"function","function":{"name":"get_time","description":"<tool>","parameters":{}}}]}',
+    ]
+    for candidate in bad_requests:
+        var rejected = False
+        try:
+            _ = OpenAIRequest(candidate)
+        except:
+            rejected = True
+        if not rejected:
+            raise Error("Unsupported Gemma tool request accepted")
+
+
+def test_boolean_json_schema_admission() raises:
+    var schema = String('{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"boolean"}}}')
+    var request = OpenAIRequest('{"model":"m","prompt":"Is this true?","response_format":' + schema + '}')
+    if request.output_mode != "json_boolean" or request.stream:
+        raise Error("Strict Boolean JSON schema did not select bounded output mode")
+    var bad: List[String] = [
+        '{"type":"json_object"}',
+        '{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"string"}}}',
+        '{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"boolean","enum":[true]}}}',
+        '{"type":"json_schema","json_schema":{"name":"answer","strict":false,"schema":{"type":"boolean"}}}',
+        '{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"boolean"}}}',
+        '{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"boolean"},"schema":{"type":"boolean"}}}',
+        '{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"boolean"}}',
+    ]
+    for candidate in bad:
+        var rejected = False
+        try:
+            _ = OpenAIRequest('{"model":"m","prompt":"x","response_format":' + candidate + '}')
+        except:
+            rejected = True
+        if not rejected:
+            raise Error("Unsupported or malformed Boolean JSON schema was admitted")
+    var rejected = False
+    try:
+        _ = OpenAIRequest('{"model":"m","prompt":"x","stream":true,"response_format":' + schema + '}')
+    except:
+        rejected = True
+    if not rejected:
+        raise Error("Boolean JSON schema admitted streaming")
+    rejected = False
+    try:
+        _ = OpenAIRequest('{"model":"m","prompt":"x","temperature":0.7,"response_format":' + schema + '}')
+    except:
+        rejected = True
+    if not rejected:
+        raise Error("Boolean JSON schema admitted non-greedy sampling")
 
 
 def test_sampling_default_precedence() raises:
@@ -476,3 +578,43 @@ def test_native_recipe_precedence() raises:
     var explicit_openai = OpenAIRequest("{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"request system\"},{\"role\":\"user\",\"content\":\"x\"}]}", base, "recipe system")
     if explicit_native.system != "" or explicit_ollama.system != "" or explicit_openai.system != "request system":
         raise Error("Request system override was concatenated with or lost to baseline")
+
+
+def _expect_ollama_option_rejection(field: String, label: String) raises:
+    var rejected = False
+    try:
+        _ = OllamaRequest(
+            "{\"model\":\"m\",\"prompt\":\"x\",\"options\":{" + field + "}}"
+        )
+    except:
+        rejected = True
+    if not rejected:
+        raise Error("Ollama accepted an out-of-range sampling option: " + label)
+
+
+def test_ollama_sampling_bounds() raises:
+    # In-range options parse through the Ollama adapter unchanged.
+    var valid = OllamaRequest(
+        "{\"model\":\"m\",\"prompt\":\"x\",\"options\":{"
+        + "\"temperature\":2.5,\"top_k\":256,\"top_p\":1,\"min_p\":0,"
+        + "\"seed\":42,\"repeat_penalty\":0.5}}"
+    )
+    if (valid.sampling.temperature != 2.5 or valid.sampling.top_k != 256
+            or valid.sampling.top_p != 1 or valid.sampling.min_p != 0
+            or valid.sampling.seed != 42
+            or valid.sampling.repetition_penalty != 0.5):
+        raise Error("valid Ollama sampling options were not applied")
+
+    # Out-of-range options fail closed through the Ollama adapter.
+    _expect_ollama_option_rejection("\"temperature\":-1", "negative temperature")
+    _expect_ollama_option_rejection("\"temperature\":1e999", "exponent temperature")
+    _expect_ollama_option_rejection("\"top_p\":0", "zero top_p")
+    _expect_ollama_option_rejection("\"top_p\":1.5", "top_p above one")
+    _expect_ollama_option_rejection("\"top_k\":0", "zero top_k")
+    _expect_ollama_option_rejection("\"top_k\":257", "top_k above 256")
+    _expect_ollama_option_rejection("\"min_p\":1.5", "min_p above one")
+    _expect_ollama_option_rejection("\"repeat_penalty\":0", "zero repeat_penalty")
+    _expect_ollama_option_rejection(
+        "\"seed\":18446744073709551616", "seed overflow"
+    )
+    print("ollama sampling bounds: PASS")

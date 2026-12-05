@@ -13,18 +13,23 @@ from cli.multi_engine import (
 )
 from config import AesirConfig, load_config_file, validate_model_store_path
 from cli.native_serve import dispatch_native_serve
+from cli.service_lifecycle import service_snapshot, stop_service
 from server.keyfiles import create_service_key
 from loader.huggingface import HuggingFaceSeer
 from cli.cuda_chat import dispatch_cuda_chat, cuda_single_shot
 from cli.hardware import dispatch_hardware, dispatch_compute
+from cli.bench import dispatch_bench
 from cli.model_inspect import dispatch_model_inspect
+from cli.vision import dispatch_vision
 from cli.doctor import dispatch_doctor
 from cli.model_preferences import DurableModelPreferences, stale_preference_count
+from cli.model_selector import get_known_model, known_model_catalogue
 from server.api import json_escape_string
 from std.ffi import external_call
 from std.memory import Pointer
 from std.memory.alloc import alloc, Layout
 from std.collections import InlineArray
+from hailo10h_direct import Hailo10HSession
 
 
 comptime MAX_MODELFILE_BYTES = 1024 * 1024
@@ -52,6 +57,9 @@ def print_general_help():
     print("  home [--model-store path] — interactive launcher; plain aesir opens it in a terminal")
     print("  keygen <new-private-file> — create an OS-random service key without overwriting")
     print("  hardware list — observed CPU/CUDA devices and backend availability")
+    print("  bench [--settle N] [--rounds N] [--pass prompt|reply|draft-check]")
+    print("      Sweep the configurations the placement engine may choose")
+    print("      (threads x devices x pass kinds) and print the machine report.")
     print("  compute plan|explain <model> [--profile auto|gemma4|llama3|qwen3]")
     print("      [--context N] [--device auto|N] [--reserve-mib N] [--model-store path]")
     print("  pull <owner/repo> <filename.gguf> --revision <commit-sha>")
@@ -59,8 +67,13 @@ def print_general_help():
     print("      [--name <name[:tag]> [--config <path>]]")
     print("      Download and verify a pinned GGUF; optionally register stored bytes.")
     print("      Default single-connection pulls resume verified partial downloads.")
+    print("  get <name[:tag]> [--config <path>]")
+    print("      Fetch one model from the in-repo known-models catalogue by name;")
+    print("      downloaded and checksum-verified before use; a mismatch is refused.")
     print("  inspect <model> [--format text|json] [--context N] [--model-store path]")
     print("      Report architecture, adapter readiness, capabilities, and memory estimate.")
+    print("  vision inspect <model> [--model-store path]")
+    print("      Report the mmproj vision tower structure beside a multimodal model.")
     print("  doctor [model] [--model-store path] [--format text|json]")
     print("      Diagnose CUDA, model integrity, disk capacity, local API ports, and one model.")
     print("  alias <short-name> <model> [--model-store path] | aliases")
@@ -77,6 +90,12 @@ def print_general_help():
     print(
         "      CPU GGUF or auto-detected native CUDA Gemma4/Llama3/Qwen3 single-shot inference."
     )
+    print(
+        "  run --accel hailo10h --model-path <model.hef> <prompt...>"
+    )
+    print(
+        "      Hailo-10H direct in-process HailoRT GenAI single-shot inference."
+    )
     print("  chat [model] --accel cuda [--profile auto|gemma4|llama3|qwen3]")
     print("      [--device auto|N] [--reserve-mib N] (default reserve: 256 MiB)")
     print("      [--model-store path | --config file] [--tui] [--prompts file] [--log file] [--max-tokens N] [--context N] [--system text]")
@@ -89,6 +108,7 @@ def print_general_help():
     print("      Optional crash recovery; restores the latest compatible committed generation.")
     print("      Interactive: /help /show /clear /new /model <name-or-alias> /save <new-file> /load <file>")
     print("      /export <new-markdown> /set <setting> <value> /bye")
+    print("      Multiline: /compose (line mode) or /edit (interactive TTY editor)")
     print("      Defaults: context auto-fits observed CUDA memory; replies use at most half of it, capped by family.")
     print("      Persistent CUDA text chat; one user turn per nonempty prompt-file line.")
     print("  config [--config <path>] [--format json|text]")
@@ -120,9 +140,13 @@ def print_general_help():
     print("  serve <name[:tag]> --accel cuda --ollama [--context N] [--max-tokens N]")
     print("      [--port 11434] [--model-store .aesir/models]; JSON and one-event NDJSON on loopback")
     print("      Also serves OpenAI /v1/models, /v1/chat/completions, and /v1/completions.")
+    print("  ps [--model-store path] [--format json]")
+    print("      Report the one verified live foreground service owned by this store.")
+    print("  stop <exact-model> [--model-store path]")
+    print("      Request SIGTERM through a verified Linux pidfd; never signal a stale PID.")
     print("Reserved but unsupported:")
-    print("  daemon; interactive run; ps")
-    print("  push; stop")
+    print("  daemon; interactive run")
+    print("  push")
     print("  llama-cli; llama-server; llama-bench; exl2; onnx; swarm")
     print(
         "See ../CAPABILITY_LEDGER.md for exact evidence and acceptance gates."
@@ -159,6 +183,7 @@ def option_requires_value(option: String) -> Bool:
         or option == "--modelfile"
         or option == "-f"
         or option == "--max-tokens"
+        or option == "--model-path"
         or option == "--config"
         or option == "-c"
         or option == "--accel"
@@ -303,6 +328,25 @@ def validate_run_option_support(options: CLIOptions) raises:
         raise Error("--nsfi is not connected to model generation")
     if options.tui_was_set:
         raise Error("--tui live telemetry is not connected to single-shot run")
+
+
+def hailo_model_path(args: List[String]) raises -> String:
+    """Reads the direct Hailo artifact argument without resolving GGUF stores."""
+    var path = String("")
+    var index = 1
+    while index < len(args):
+        if args[index] == "--model-path":
+            if index + 1 >= len(args):
+                raise Error("--model-path requires a Hailo model artifact path")
+            if len(path.bytes()) != 0:
+                raise Error("--model-path may only be supplied once")
+            path = args[index + 1]
+            index += 2
+        else:
+            index += 1
+    if len(path.bytes()) == 0:
+        raise Error("Hailo-10H run requires --model-path <model.hef>")
+    return path
 
 
 def format_model_table(models: List[ModelManifest], is_json: Bool = False):
@@ -555,6 +599,75 @@ def dispatch_pull(args: List[String]) raises:
             + " digest=" + record.digest
             + " size=" + String(record.size_bytes)
         )
+
+
+struct GetRequest(Copyable, ImplicitlyCopyable):
+    """One parsed `get` invocation (J-103): a catalogue reference."""
+
+    var reference: String
+    var config_path: String
+
+    def __init__(out self, reference: String, config_path: String):
+        self.reference = reference
+        self.config_path = config_path
+
+    def __copyinit__(out self, existing: Self):
+        self.reference = existing.reference
+        self.config_path = existing.config_path
+
+    @always_inline
+    def copy(self) -> Self:
+        return Self(self.reference, self.config_path)
+
+
+def parse_get_request(args: List[String]) raises -> GetRequest:
+    """Parses get syntax without performing network or filesystem I/O."""
+    if len(args) < 2:
+        var known = String("")
+        for entry in known_model_catalogue():
+            if len(known.bytes()) > 0:
+                known += ", "
+            known += entry.reference()
+        raise Error(
+            "get requires a catalogue model reference (known: " + known + ")"
+        )
+    var reference = normalize_model_reference(args[1])
+    var config_path = String("")
+    var index = 2
+    while index < len(args):
+        var option = args[index]
+        if option != "--config":
+            raise Error("unknown get option: " + option)
+        if len(config_path.bytes()) > 0:
+            raise Error("duplicate get option: " + option)
+        if index + 1 >= len(args):
+            raise Error("missing value for get option " + option)
+        config_path = args[index + 1]
+        index += 2
+    return GetRequest(reference, config_path)
+
+
+def dispatch_get(args: List[String]) raises:
+    """Fetches one catalogue model and verifies it before use (J-103).
+
+    The standalone form of the picker's fetch leg: the entry is
+    resolved against the in-repo catalogue, fetched through pull's
+    machinery (download_hf_model + ingest_model via fetch_known_model),
+    and registered only after size + header + SHA-256 verification;
+    a mismatch refuses with its reason and registers nothing.
+    """
+    var request = parse_get_request(args)
+    var config = AesirConfig()
+    if len(request.config_path.bytes()) > 0:
+        config = load_config_file(request.config_path)
+    var store_root = config.model_store_path
+    # Reject invalid/corrupt store state before beginning a transfer.
+    _ = DurableModelStore(store_root)
+    var reference = get_known_model(request.reference, store_root)
+    print(
+        "Got catalogue model: " + reference
+        + " (fetched and checksum-verified, or already installed)"
+    )
 
 
 def _read_bounded_modelfile(path: String) raises -> String:
@@ -931,6 +1044,45 @@ def dispatch_command(args: List[String]) raises:
     dispatch_command(args, store)
 
 
+def dispatch_service_command(args: List[String]) raises:
+    var cmd = args[0]
+    var store_path = String(".aesir/models")
+    var json = False
+    var index = 1 if cmd == "ps" else 2
+    if cmd == "stop" and (len(args) < 2 or args[1].startswith("--")):
+        raise Error("Usage: aesir stop <exact-model> [--model-store path]")
+    var seen_store = False
+    while index < len(args):
+        if args[index] == "--model-store" and not seen_store and index + 1 < len(args):
+            store_path = args[index + 1]
+            seen_store = True
+            index += 2
+        elif cmd == "ps" and args[index] == "--format" and not json and index + 1 < len(args) and args[index + 1] == "json":
+            json = True
+            index += 2
+        else:
+            raise Error("Usage: aesir ps [--model-store path] [--format json] | aesir stop <exact-model> [--model-store path]")
+    if cmd == "stop":
+        var stopped = stop_service(store_path, args[1])
+        print("Stop requested for owned service: " + stopped.model + " pid=" + String(stopped.pid))
+        return
+    var current = service_snapshot(store_path)
+    if json:
+        if not current.live:
+            print("{\"schema_version\":1,\"services\":[]}")
+        else:
+            print("{\"schema_version\":1,\"services\":[{\"pid\":" + String(current.pid) +
+                  ",\"port\":" + String(current.port) +
+                  ",\"model\":\"" + json_escape_string(current.model) +
+                  "\",\"digest\":\"" + json_escape_string(current.digest) +
+                  "\",\"mode\":\"" + current.mode + "\"}]}")
+    elif current.live:
+        print("Live service: " + current.model + " pid=" + String(current.pid) +
+              " port=" + String(current.port) + " mode=" + current.mode)
+    else:
+        print("No live service owns this model store")
+
+
 def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
     """Routes implemented commands and rejected reserved surfaces using a shared store context.
     """
@@ -956,8 +1108,16 @@ def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
         dispatch_pull(args)
         return
 
+    if cmd == "get":
+        dispatch_get(args)
+        return
+
     if cmd == "inspect":
         dispatch_model_inspect(args)
+        return
+
+    if cmd == "vision":
+        dispatch_vision(args)
         return
 
     if cmd == "doctor":
@@ -979,12 +1139,20 @@ def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
         dispatch_native_serve(args)
         return
 
+    if cmd == "ps" or cmd == "stop":
+        dispatch_service_command(args)
+        return
+
     if cmd == "hardware":
         dispatch_hardware(args)
         return
 
     if cmd == "compute":
         dispatch_compute(args)
+        return
+
+    if cmd == "bench":
+        dispatch_bench(args)
         return
 
     var options = parse_cli_options(args)
@@ -1000,6 +1168,29 @@ def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
 
     if cmd == "run":
         validate_run_option_support(options)
+        var config = effective_config(options)
+        validate_single_shot_config_support(config)
+        if config.acceleration_backend == "hailo10h":
+            var hailo_path = hailo_model_path(args)
+            var hailo_positionals = collect_run_positionals(args)
+            if len(hailo_positionals) < 1:
+                raise Error(
+                    "'run' requires prompt text after --model-path <model.hef>"
+                )
+            var hailo_prompt = String("")
+            for i in range(0, len(hailo_positionals)):
+                if i > 0:
+                    hailo_prompt += String(" ")
+                hailo_prompt += hailo_positionals[i]
+            var trimmed_hailo_prompt = String(hailo_prompt.strip())
+            if len(trimmed_hailo_prompt.bytes()) == 0:
+                raise Error("single-shot run prompt text must not be empty")
+            var session = Hailo10HSession(hailo_path)
+            var generated = session.generate(trimmed_hailo_prompt, options.max_tokens)
+            print(generated)
+            session.close()
+            return
+
         var positionals = collect_run_positionals(args)
         if len(positionals) < 1:
             raise Error(
@@ -1013,9 +1204,6 @@ def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
                 + model_name
                 + " --accel cuda'"
             )
-
-        var config = effective_config(options)
-        validate_single_shot_config_support(config)
         if config.acceleration_backend != "cuda":
             require_verified_cpu_backend(config)
 
@@ -1034,20 +1222,8 @@ def dispatch_command(args: List[String], mut store: RuneModelStore) raises:
             run_single_shot(resolved.path, trimmed_prompt, options.max_tokens)
         return
 
-    if cmd == "ps":
-        _ = store
-        _ = is_json
-        raise Error(
-            "runtime process registry command 'ps' is not implemented"
-        )
-
     if cmd == "daemon":
         raise Error("daemon is unsupported; use explicit foreground serve with authentication")
-
-    if cmd == "stop":
-        raise Error(
-            "engine process control command '" + cmd + "' is not implemented"
-        )
 
     if cmd == "push":
         raise Error(

@@ -33,6 +33,107 @@ failures. --no-prefix-cache distinguishes fresh prefill from repeated prefixes.
 Run measurements while other GPU tests are idle. It owns its temporary process
 and key, not the supervised deployment. See ../docs/NATIVE_PERFORMANCE.md.
 
+benchmark_runtime_v1.py is the S25 supervised streaming measurement runner.
+It retains two process-load timings, raw per-request wall/first-text/phase
+timings and token counts, p50/p95 request latency, binary/model digests,
+process RAM high-water, sampled per-process NVIDIA VRAM where observable, and
+sampled device-wide VRAM with a prelaunch comparison. Device-wide use may
+include other workloads and is never attributed solely to Aesir.
+The first process load is **not** a cold-host proof; both loads inherit unknown
+OS/driver cache state. Choose a fresh `--output` path and do not run other GPU
+tests concurrently. `test_benchmark_runtime_v1.py` checks its parser and
+adversarial evidence gates without claiming physical inference.
+`validate_runtime_baseline_v1.py` independently checks a completed retained
+report: identities, paired process loads, complete raw samples and recomputed
+summary quantiles. Its synthetic mutation tests are in
+`test_validate_runtime_baseline_v1.py`; they do not independently authenticate
+the physical model or GPU measurements.
+
+`test_model_browser_pty.py` drives the standalone native Mojo
+`tests/test_model_browser.mojo` harness through a real Linux PTY. Build that
+harness with the supported CUDA-targeted Mojo environment, then pass its
+binary path to the script. It checks bounded pages, narrow rendering, resize,
+selection, help, invalid choice and cancellation without loading model bytes.
+The product-level catalog/chat smoke is separate.
+
+`test_chat_history_pty.py` is an opt-in physical-CUDA chat smoke: it starts an
+explicit native binary against an already installed model, drives a real PTY
+through one public mixed-script prompt, resizes the terminal, and checks history,
+numbered turn pages, conservative mixed-script width, command help, and invalid-page
+rejection. It also checks owner-private full-text export and duplicate-path
+refusal. It does not download or publish model data.
+
+`test_chat_compose_pty.py` is an opt-in physical-CUDA chat smoke using an
+already installed model. It checks that cancellation commits no turn, undo
+removes a line, blank and Unicode lines survive, and a draft beginning with
+`/bye` is submitted as literal prompt text. It also sends a real SIGINT to
+check draft cancellation without committing a turn, and resizes from 80 to 24
+and back to 80 columns during an unfinished draft. It makes no model download.
+
+`test_chat_compose_input.py` drives the model-free
+`tests/chat_compose_input.mojo` harness through redirected EOF (including a
+partial final line), empty `/send`, and explicit Unicode submission.
+
+`test_terminal_input_pty.py` drives the model-free native
+`tests/test_terminal_input.mojo` raw-mode lease. It checks redirected-stream
+refusal and exact PTY termios restoration after both normal input and an
+injected error; it does not load a model or enable cursor editing in chat.
+
+`tests/test_cursor_draft.mojo` checks model-free cursor movement and edits at
+UTF-8 scalar boundaries plus rejection at the shared 64 KiB/128-line draft
+limits. It does not exercise a terminal or claim grapheme-cell rendering.
+
+`tests/test_terminal_keys.mojo` checks model-free incremental raw-byte key
+classification, including arrows, home/end/delete, interrupt/EOF, incomplete
+escape flush and overlong/unknown CSI recovery. It does not decode UTF-8 text
+or drive the user-facing chat editor.
+
+`tests/test_terminal_utf8.mojo` checks model-free text-byte assembly into
+complete UTF-8 scalars, control/format rejection, malformed-sequence recovery
+and incomplete-sequence flush. It does not drive a PTY or model.
+
+`test_terminal_events_pty.py` drives the model-free native
+`tests/test_terminal_events.mojo` harness through a real Linux PTY. It checks
+Unicode cursor edits, raw Ctrl+C cancellation, malformed and cross-escape
+UTF-8 rejection, idle escape/scalar recovery, redirected refusal, and exact
+termios restoration. It does not enable the editor in chat or load a model.
+
+`tests/test_terminal_editor_view.mojo` checks pure, fixed-height draft rows
+at 24/80 columns, cursor-visible horizontal/vertical windows, Unicode and
+control-byte sanitization, invalid dimensions and the 64 KiB draft bound. It
+does not emit terminal redraw sequences or load a model.
+
+`test_terminal_screen_pty.py` drives the model-free native
+`tests/test_terminal_screen.mojo` harness through alternate-screen redraw,
+Unicode/multiline editing, resize, Ctrl+C cancellation, undersized-terminal
+refusal, bracketed paste (CRLF and literal command-like text), oversized-paste
+rejection and injected-error cleanup. It verifies paste mode, cursor, prior
+screen and termios are restored; it does not route a draft into CUDA chat.
+
+`test_chat_editor_pty.py` drives the real `/edit` reader without loading a
+model. It verifies literal multiline bracketed paste, empty-submit refusal,
+UTF-8 forward deletion, Ctrl+C cancellation, oversized-paste guidance and
+terminal restoration. It also checks undersized refusal and mid-draft shrink
+cleanup, plus idle no-redraw, valid resize and undersized cancellation without
+input. Its paced-paste case delays CRLF, UTF-8 bytes and the closing bracketed
+paste marker beyond the idle poll interval; an incomplete final scalar is
+dropped safely. `test_chat_editor_cuda_pty.py` is an opt-in physical-CUDA smoke
+using an already installed model; it checks undersized refusal, shrink recovery,
+24-to-120-column draft retention, cancellation (including external SIGINT and
+pending input), and one literal pasted multiline prompt committed as a turn.
+By default it drives the installed-model chooser. Pass `--model PATH` and
+`--expect-model PROFILE` to verify an explicit local model such as Qwen
+without a download or catalog mutation.
+`test_chat_transcript_cuda_pty.py --clusters --model PATH` is a separate
+installed-model PTY acceptance for repeated accent, pictographic-join and
+flag atoms in `/transcript`; it checks whole-cluster paging, terminal
+restoration and committed history without downloading a model.
+
+`test_chat_redirected.py` is an opt-in physical-CUDA, non-PTY smoke using an
+already installed model. It pipes selection, Unicode compose, history and exit
+through standard input and checks the captured output for one committed turn
+without ANSI escape sequences. It makes no model download.
+
 The optional extended suite and --max-tokens exercise larger public prompts and
 sustained generation. compare_native_benchmarks.py requires complete identical
 request/reply sequences and actual model/policy identity, recomputes warm medians
