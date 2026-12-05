@@ -14,12 +14,13 @@ pure prefill work, the TTFT proxy used for tuning).
 from std.sys import argv
 from std.math import isfinite
 from core.gemma4_cuda import Gemma4CUDASession
+from core.flash_config import FlashConfig
 from core.sampling_config import NativeSamplingConfig
 from core.generation_control import monotonic_milliseconds
 
 
 def run_fidelity(path: String) raises:
-    var session = Gemma4CUDASession(path, 8192, prefill_batch=16)
+    var session = Gemma4CUDASession(path, 8192, prefill_batch=16, flash=FlashConfig(False))  # F-1: this test grades prefill tiles vs serial on the FP path bit-exactly; flash (default ON) is tolerance-graded and pinned OFF here, per the DP4A gate design rule for this test
     var staging = session.context.enqueue_create_host_buffer[DType.float32](session.scores_offset + session.profile.attention_heads * session.context_length)
     var reference = List[Float32]()
     var replies = List[String]()
@@ -93,7 +94,7 @@ def run_fidelity(path: String) raises:
 
 
 def run_timing(path: String, batch: Int, count: Int) raises:
-    var session = Gemma4CUDASession(path, 8192, prefill_batch=batch)
+    var session = Gemma4CUDASession(path, 8192, prefill_batch=batch, flash=FlashConfig(False))
     var tokens = List[Int]()
     for _ in range(count):
         tokens.append(1000)

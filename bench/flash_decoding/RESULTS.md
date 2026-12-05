@@ -49,3 +49,32 @@ the buffer-creation loop poison later launches size-dependently
 (illegal address at total >~512K floats, silent at smaller sizes);
 fresh unsafe_ptr() per launch from the buffer list is the working
 pattern. KV filled device-side by a hash kernel (no large host copy).
+
+## Integrated (flash ON vs OFF, same binary, ABBA, s6 prompt, greedy)
+
+Decode marginal (512/1024 wall pairs): OFF 35.65 / 35.5 tok/s
+(Checkpoint 3's 36.15 class reproduced), ON 45.3 / 45.0 tok/s
+=> +27% decode. Greedy outputs byte-identical ON vs OFF at 512 and
+1024 tokens on this prompt. Pack (flag ON, production payload):
+26/29 parses, 632 entities, failure set {1994 malformed, 3188
+malformed, 3785 http_error} — identical to Checkpoint 3 in every
+particular; pack wall 1137.7 s vs CP3 1234.5 s. Peak VRAM 3478 MiB.
+
+Fidelity gate (DP4A design legs, flash probe = dp4a probe adapted):
+all 6 probe prompts x {standard, teacher-forced}: 65/65 top-1
+agreement, rank<=2 65/65, KL mean ~1e-10 (bar 0.01), flips 0,
+unexplained flips 0, max |dlogit| <= 5.8e-05. Long leg: 512/512
+agree, no divergence. test_gemma4_prefill PASS with flash OFF
+(262,144 logits bit-exact); test_local_protocol PASS.
+
+## Ship verdict: DEFAULT ON
+
+Gate green + decode materially up (+27%) => flash is the default
+decode attention; --flash off is the escape hatch and restores the
+pre-F-1 routing exactly (proven: explicit-off chat byte-identical
+to the OFF runs; no-flag chat byte-identical to explicit-on).
+test_gemma4_prefill pins its session flash=OFF (its bit-exact claim
+belongs to the FP path, per the DP4A gate design rule for that
+test). S8 kernels byte-untouched: gemma4_kernels.mojo sha256
+cf6af25b85084fb406d6cf838e58b45b011c71d6a503e804ed5ad59bafe928fe
+before and after the slice.

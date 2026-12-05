@@ -2,7 +2,9 @@
 
 Additional kernels + routing beside the S8 path; this config only
 selects routing at session construction, in the DP4A/MMVQ/LUT flag
-style. Default OFF until the fidelity gate certifies it. Spec:
+style. DEFAULT ON since the F-1 fidelity gate certified it (probe
+65/65 x12, pack identical to Checkpoint 3, decode +27%); --flash off
+is the escape hatch and restores the pre-F-1 routing exactly. Spec:
 on|off — no per-class axes in v1 (the dispatch table inside the
 session is measured data, see bench/flash_decoding/RESULTS.md).
 """
@@ -11,7 +13,7 @@ session is measured data, see bench/flash_decoding/RESULTS.md).
 struct FlashConfig(Copyable, ImplicitlyCopyable):
     var enabled: Bool
 
-    def __init__(out self, enabled: Bool = False):
+    def __init__(out self, enabled: Bool = True):
         self.enabled = enabled
 
     def validate(self) raises:
@@ -22,8 +24,10 @@ struct FlashConfig(Copyable, ImplicitlyCopyable):
 
 
 def flash_config_from_spec(spec: String) raises -> FlashConfig:
-    if spec == "" or spec == "off":
+    if spec == "":
         return FlashConfig()
+    if spec == "off":
+        return FlashConfig(False)
     if spec == "on":
         return FlashConfig(True)
     raise Error("flash spec must be on or off: " + spec)
