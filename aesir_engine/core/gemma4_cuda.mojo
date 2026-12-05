@@ -13,6 +13,8 @@ from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.dp4a_config import Dp4aConfig
 from core.mmvq_config import MmvqConfig
 from core.lut_config import LutConfig
+from core.flash_config import FlashConfig
+from core.flash_attention import flash_attention_kernel, flash_combine_kernel, flash_split_count, FlashFloats
 from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
 from core.mmvq_projection import quantize_q8_1_kernel, mmvq_block_matvec_kernel
 from core.dp4a_projection import quantize_q8_kernel, dp4a_block_matvec_kernel, rotate_activation_kernel, dequant_fp_kernel, rotate_quantize_w_kernel, dp4a_rot_matvec_kernel
@@ -87,6 +89,7 @@ struct Gemma4CUDASession(ControlledTextSession):
     var dp4a: Dp4aConfig
     var mmvq: MmvqConfig
     var lut: LutConfig
+    var flash: FlashConfig
     var lut_coef_bufs: List[DeviceBuffer[DType.float32]]
     var lut_coef_names: List[String]
     var lut_fallbacks: List[String]
@@ -112,7 +115,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                  prefix_cache: Bool = True, prefill_batch: Int = 0,
                  dp4a: Dp4aConfig = Dp4aConfig(),
                  mmvq: MmvqConfig = MmvqConfig(),
-                 lut: LutConfig = LutConfig()) raises:
+                 lut: LutConfig = LutConfig(),
+                 flash: FlashConfig = FlashConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
@@ -120,6 +124,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.mmvq = mmvq
         lut.validate()
         self.lut = lut
+        flash.validate()
+        self.flash = flash
         self.lut_coef_bufs = List[DeviceBuffer[DType.float32]]()
         self.lut_coef_names = List[String]()
         self.lut_fallbacks = List[String]()
@@ -180,7 +186,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         var memory = gemma4_profile_memory_plan(Int(self.model.source.file_size), admitted_context, self.profile)
         memory.admit_observed(Int(self.context.get_memory_info()[0]), reserve_bytes)
         self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
-        self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * 32 * 512)
+        self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * (64 if self.flash.enabled else 32) * 512)
         self.rot_q = self.context.enqueue_create_buffer[DType.uint8](1)
         self.rot_s = self.context.enqueue_create_buffer[DType.float32](1)
         self.rot_fp = self.context.enqueue_create_buffer[DType.float32](1)
@@ -204,7 +210,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description())
         if self.lut.enabled:
             self.build_lut_coef()
 
@@ -713,9 +719,29 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(K), Int64(V), Int64(kv_offset), Int64(capacity), Int64(kv_width), Int64(self.position), grid_dim=(kv_width + 127) // 128, block_dim=128)
             var count = min(self.position + 1, capacity)
             var start = self.position + 1 - count
-            self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
-            self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
-            if not local and count >= 1024:
+            if self.flash.enabled and not local and count >= 64:
+                # F-1 flash-decoding (global layers): one fused pass,
+                # online softmax per (head, split) warp + combine.
+                # Meta (m, l) pairs ride the scores region, unused here.
+                var fsplits = flash_split_count(width, count)
+                if width == 256:
+                    self.context.enqueue_function[flash_attention_kernel[256]](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                else:
+                    self.context.enqueue_function[flash_attention_kernel[512]](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[flash_combine_kernel](self.a(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(ATT), Int64(width), Int64(self.profile.attention_heads), Int64(fsplits), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            elif self.flash.enabled and local and count >= 64:
+                # F-1 dispatch (measured): local layers take the S8
+                # sequence under the flash flag — flash loses to it at
+                # 256x512 (47.3 vs 41.1 us) and the production local
+                # path is the 220.7 us serial sequence.
+                self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                comptime LSPLITS = 32
+                self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * LSPLITS * width + 127) // 128, block_dim=128)
+                self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(ATT), Int64(width), Int64(self.profile.attention_heads), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            elif not local and count >= 1024:
+                self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
                 # S8 split-K (flash-decoding): the serial attention scan is
                 # one thread per (head, dim) looping over the whole depth --
                 # the measured 6.7 us/depth-token slope lives in the global
@@ -728,6 +754,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
                 self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             else:
+                self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
                 self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             self.matvec_decode(prefix + "attn_output.weight", ATT, TEMP, 2, layer)
             self.norm(prefix + "post_attention_norm.weight", TEMP, TEMP, self.profile.hidden_size)

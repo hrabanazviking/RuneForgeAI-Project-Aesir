@@ -102,3 +102,21 @@ def flash_combine_kernel(a: FlashFloats, meta_arg: Int64, partials_arg: Int64,
                 total += wgt * a.unsafe_load(partials + (head * splits + s) * width + j)
                 denom += wgt * ls
         a.unsafe_store(dst + i, total / denom if denom > 0 else Float32(0.0))
+
+
+def flash_split_count(width: Int, count: Int) -> Int:
+    """Measured occupancy split table (bench/flash_decoding/RESULTS.md).
+    Width 512: 64 splits win at count 512 and at 4096; 96/128 regress
+    in the combine. Width 256: 32 wins at 4096, and the local route
+    does not use this table (it takes the S8 sequence at 32 splits)."""
+    if width == 512:
+        if count <= 128:
+            return 16
+        if count <= 256:
+            return 32
+        return 64
+    if count <= 128:
+        return 8
+    if count <= 256:
+        return 16
+    return 32
