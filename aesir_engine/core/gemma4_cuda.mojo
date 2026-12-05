@@ -9,11 +9,12 @@ from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
 from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
-from core.packed_projection import four_matvec_kernel, block_matvec_kernel
+from core.packed_projection import four_matvec_kernel, block_matvec_kernel, batch_head_kernel
 from core.dp4a_config import Dp4aConfig
 from core.mmvq_config import MmvqConfig
 from core.lut_config import LutConfig
 from core.flash_config import FlashConfig
+from core.spec_config import SpecConfig
 from core.flash_attention import flash_attention_kernel, flash_combine_kernel, flash_split_count, FlashFloats
 from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
 from core.mmvq_projection import quantize_q8_1_kernel, mmvq_block_matvec_kernel
@@ -90,6 +91,14 @@ struct Gemma4CUDASession(ControlledTextSession):
     var mmvq: MmvqConfig
     var lut: LutConfig
     var flash: FlashConfig
+    var spec: SpecConfig
+    var spec_logits: DeviceBuffer[DType.float32]
+    var spec_head_ok: Bool
+    var spec_queue: List[Int]
+    var spec_qpos: Int
+    var spec_rounds: Int
+    var spec_accepted: Int
+    var spec_proposed: Int
     var lut_coef_bufs: List[DeviceBuffer[DType.float32]]
     var lut_coef_names: List[String]
     var lut_fallbacks: List[String]
@@ -116,7 +125,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                  dp4a: Dp4aConfig = Dp4aConfig(),
                  mmvq: MmvqConfig = MmvqConfig(),
                  lut: LutConfig = LutConfig(),
-                 flash: FlashConfig = FlashConfig()) raises:
+                 flash: FlashConfig = FlashConfig(),
+                 spec: SpecConfig = SpecConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
@@ -126,6 +136,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.lut = lut
         flash.validate()
         self.flash = flash
+        spec.validate()
+        self.spec = spec
+        self.spec_queue = List[Int]()
+        self.spec_qpos = 0
+        self.spec_rounds = 0
+        self.spec_accepted = 0
+        self.spec_proposed = 0
+        self.spec_head_ok = False
         self.lut_coef_bufs = List[DeviceBuffer[DType.float32]]()
         self.lut_coef_names = List[String]()
         self.lut_fallbacks = List[String]()
@@ -206,11 +224,19 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.span_start = -1
         self.span_count = 0
         self.span_active = False
+        # S-1 speculation: per-position logits rows for the verify tile
+        # (max tile width 16 x vocab). The lm_head tensor must be a
+        # K-quant with columns % 256 == 0 for the tile head kernel;
+        # anything else leaves spec_head_ok False and speculation
+        # never engages (plain path verbatim).
+        self.spec_logits = self.context.enqueue_create_buffer[DType.float32](16 * self.profile.vocabulary_size)
+        var embd = self.model.tensors["token_embd.weight"]
+        self.spec_head_ok = (embd.kind == 12 or embd.kind == 13 or embd.kind == 14) and embd.columns % 256 == 0
         # One initial upload. No layer weights or KV are staged through the CPU
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description())
         if self.lut.enabled:
             self.build_lut_coef()
 
@@ -628,6 +654,315 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.position += batch
         self.healthy = True
 
+    def project_tile_n(self, name: String, src: Int, dst: Int, n: Int) raises:
+        """project_tile at a runtime tile width in {4, 8, 16}."""
+        var t = self.model.tensors[name]
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 != 0:
+            raise Error("K-quant tile projection requires columns % 256 == 0")
+        var grid = (t.rows + 3) // 4
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
+            if n == 16:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 16]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+            elif n == 8:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 8]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+            elif n == 4:
+                if t.kind == 12:
+                    self.context.enqueue_function[four_matvec_kernel[12, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                elif t.kind == 13:
+                    self.context.enqueue_function[four_matvec_kernel[13, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+                else:
+                    self.context.enqueue_function[four_matvec_kernel[14, 4]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), Int64(self.stride), grid_dim=grid, block_dim=128)
+            else:
+                raise Error("Tile width must be 4, 8 or 16")
+        else:
+            for token in range(n):
+                var base = token * self.stride
+                self.matvec(name, base + src, base + dst)
+
+    def head_tile(self, n: Int) raises:
+        """Batched lm_head for a verify tile: hidden rows at N + t*stride
+        in the arena, logits rows at t*vocab in the spec buffer."""
+        var t = self.model.tensors["token_embd.weight"]
+        var grid = (t.rows * 32 + 127) // 128
+        var sl = Floats(unsafe_from_address=Int(self.spec_logits.unsafe_ptr()))
+        if n == 16:
+            if t.kind == 12:
+                self.context.enqueue_function[batch_head_kernel[12, 16]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            elif t.kind == 13:
+                self.context.enqueue_function[batch_head_kernel[13, 16]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[batch_head_kernel[14, 16]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+        elif n == 8:
+            if t.kind == 12:
+                self.context.enqueue_function[batch_head_kernel[12, 8]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            elif t.kind == 13:
+                self.context.enqueue_function[batch_head_kernel[13, 8]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[batch_head_kernel[14, 8]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+        elif n == 4:
+            if t.kind == 12:
+                self.context.enqueue_function[batch_head_kernel[12, 4]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            elif t.kind == 13:
+                self.context.enqueue_function[batch_head_kernel[13, 4]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[batch_head_kernel[14, 4]](self.w(), self.a(), sl, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(N), Int64(0), Int64(self.stride), Int64(self.profile.vocabulary_size), grid_dim=grid, block_dim=128)
+        else:
+            raise Error("Tile width must be 4, 8 or 16")
+
+    def verify_tile(mut self, tokens: List[Int], n: Int) raises -> List[Int]:
+        """One batched verify forward over n tokens (n in {4, 8, 16}).
+
+        Mirrors prefill_tile layer-for-layer for the hidden states
+        (tiled projections, per-token element/norm/rope/KV ops) and
+        forward() exactly for attention: the same four-way dispatch
+        (flash global / flash-local S8 sequence / S8 global / serial)
+        runs per tile position with that position's count, so each
+        position's logits are the single-token forward's logits for
+        the same prefix. Logits land in the spec buffer via the tile
+        head kernel (bit-exact per row vs the serial lm_head matvec);
+        returns the per-position argmax predictions. On return all n
+        tokens are committed (position advanced by n); the caller
+        rolls back the rejected tail."""
+        if not self.healthy or (n != 4 and n != 8 and n != 16):
+            raise Error("Verify tile requires a healthy session and width 4, 8 or 16")
+        if self.position < 0 or self.position + n > self.context_length:
+            raise Error("Verify tile exceeds context bounds")
+        for t in range(n):
+            if tokens[t] < 0 or tokens[t] >= self.profile.vocabulary_size:
+                raise Error("Verify token exceeds vocabulary")
+        self.healthy = False
+        var hidden = self.profile.hidden_size
+        var ple_width = self.profile.layer_count * self.profile.per_layer_input_size
+        for t in range(n):
+            var base = t * self.stride
+            var token = tokens[t]
+            self.sampler.record(token)
+            self.embed("token_embd.weight", token, base + X, sqrt(Float32(hidden)))
+            self.embed("per_layer_token_embd.weight", token, base + PLE, 16)
+        self.project_tile_n("per_layer_model_proj.weight", X, PLE_TEMP, n)
+        for t in range(n):
+            var base = t * self.stride
+            self.norm("per_layer_proj_norm.weight", base + PLE_TEMP, base + PLE_TEMP, self.profile.per_layer_input_size, self.profile.layer_count, 1.0 / sqrt(Float32(hidden)))
+            self.element(1, base + PLE, base + PLE_TEMP, base + PLE, ple_width, 1.0 / sqrt(Float32(2)))
+        for layer in range(self.profile.layer_count):
+            var prefix = "blk." + String(layer) + "."
+            var local = self.profile.is_local(layer)
+            var width = self.profile.head_dim(layer)
+            var capacity = 512 if local else self.context_length
+            var factors = -1 if local else self.model.tensors["rope_freqs.weight"].offset
+            var freq_base = Float32(10000 if local else 1000000)
+            var kv_layer = self.profile.kv_layer(layer)
+            var kv_offset = self.kv_offsets[kv_layer]
+            for t in range(n):
+                var base = t * self.stride
+                self.norm(prefix + "attn_norm.weight", base + X, base + N, hidden)
+            self.project_tile_n(prefix + "attn_q.weight", N, Q, n)
+            for t in range(n):
+                var base = t * self.stride
+                var position = self.position + t
+                self.norm(prefix + "attn_q_norm.weight", base + Q, base + Q, width, self.profile.attention_heads)
+                self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + Q), Int64(width), Int64(self.profile.attention_heads), Int64(position), freq_base, Int64(factors), grid_dim=(width * self.profile.attention_heads // 2 + 127) // 128, block_dim=128)
+            if self.profile.owns_kv(layer):
+                self.project_tile_n(prefix + "attn_k.weight", N, K, n)
+                self.project_tile_n(prefix + "attn_v.weight", N, V, n)
+                var kv_width = width * self.profile.kv_heads
+                for t in range(n):
+                    var base = t * self.stride
+                    var position = self.position + t
+                    self.norm(prefix + "attn_k_norm.weight", base + K, base + K, width, self.profile.kv_heads)
+                    self.norm("", base + V, base + V, width, self.profile.kv_heads)
+                    self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + K), Int64(width), Int64(self.profile.kv_heads), Int64(position), freq_base, Int64(factors), grid_dim=(kv_width // 2 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(base + K), Int64(base + V), Int64(kv_offset), Int64(capacity), Int64(kv_width), Int64(position), grid_dim=(kv_width + 127) // 128, block_dim=128)
+            for t in range(n):
+                var base = t * self.stride
+                var position = self.position + t
+                var count = min(position + 1, capacity)
+                var start_pos = position + 1 - count
+                if self.flash.enabled and not local and count >= 64:
+                    var fsplits = flash_split_count(width, count)
+                    if width == 256:
+                        self.context.enqueue_function[flash_attention_kernel[256]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                    else:
+                        self.context.enqueue_function[flash_attention_kernel[512]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[flash_combine_kernel](self.a(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(fsplits), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                elif self.flash.enabled and local and count >= 64:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    comptime LSPLITS = 32
+                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * LSPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                elif not local and count >= 1024:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    comptime SPLITS = 32
+                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                else:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(base + ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            self.project_tile_n(prefix + "attn_output.weight", ATT, TEMP, n)
+            for t in range(n):
+                var base = t * self.stride
+                self.norm(prefix + "post_attention_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.norm(prefix + "ffn_norm.weight", base + X, base + N, hidden)
+            self.project_tile_n(prefix + "ffn_up.weight", N, UP, n)
+            self.project_tile_n(prefix + "ffn_gate.weight", N, GATE, n)
+            for t in range(n):
+                var base = t * self.stride
+                self.element(2, base + GATE, base + UP, base + UP, self.profile.ffn_size(layer))
+            self.project_tile_n(prefix + "ffn_down.weight", UP, TEMP, n)
+            for t in range(n):
+                var base = t * self.stride
+                self.norm(prefix + "post_ffw_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+            self.project_tile_n(prefix + "inp_gate.weight", X, N, n)
+            for t in range(n):
+                var base = t * self.stride
+                self.element(2, base + N, base + PLE + layer * self.profile.per_layer_input_size, base + N, self.profile.per_layer_input_size)
+            self.project_tile_n(prefix + "proj.weight", N, TEMP, n)
+            for t in range(n):
+                var base = t * self.stride
+                self.norm(prefix + "post_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.element(3, base + X, self.model.tensors[prefix + "layer_output_scale.weight"].offset, base + X, hidden)
+        for t in range(n):
+            var base = t * self.stride
+            self.norm("output_norm.weight", base + X, base + N, hidden)
+        self.head_tile(n)
+        var vocab = self.profile.vocabulary_size
+        var sl = Floats(unsafe_from_address=Int(self.spec_logits.unsafe_ptr()))
+        for t in range(n):
+            var off = t * vocab
+            self.context.enqueue_function[element_kernel](self.w(), sl, Int64(4), Int64(off), Int64(0), Int64(off), Int64(vocab), Float32(30), grid_dim=(vocab + 127) // 128, block_dim=128)
+        var preds = List[Int]()
+        for t in range(n):
+            self.sampler.select(sl, t * vocab, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), vocab, -1, -1)
+            self.context.enqueue_copy(self.host_output, self.output)
+            self.context.synchronize()
+            var r = Int(self.host_output[0])
+            if r < 0 or r >= vocab:
+                raise Error("Verify tile produced non-finite logits")
+            preds.append(r)
+        for t in range(n):
+            self.committed_tokens.append(tokens[t])
+        self.position += n
+        self.healthy = True
+        return preds^
+
+    def spec_drafts(self, anchor: Int) -> List[Int]:
+        """Prompt-lookup drafts: continuation of the most recent
+        occurrence of the history's last bigram, sized to the largest
+        admitted draft length (3, 7 or 15, capped by spec.max_draft)
+        whose continuation actually exists in the history."""
+        var hist = self.committed_tokens.copy()
+        hist.append(anchor)
+        var total = len(hist)
+        var out = List[Int]()
+        if total < 3:
+            return out^
+        var k0 = hist[total - 2]
+        var k1 = hist[total - 1]
+        var i = total - 3
+        while i >= 0:
+            if hist[i] == k0 and hist[i + 1] == k1:
+                var avail = total - (i + 2)
+                var k = 0
+                if avail >= 15 and self.spec.max_draft >= 15:
+                    k = 15
+                elif avail >= 7 and self.spec.max_draft >= 7:
+                    k = 7
+                elif avail >= 3:
+                    k = 3
+                if k > 0:
+                    for j in range(k):
+                        out.append(hist[i + 2 + j])
+                    return out^
+            i -= 1
+        return out^
+
+    def spec_step(mut self, token: Int) raises -> Int:
+        """Commit `token` and return the next pending prediction,
+        via one speculation round when engaged, else the plain
+        forward verbatim. Accepted verified tokens queue behind the
+        returned pending in spec_queue (all already committed)."""
+        if not self.spec.enabled or not self.spec_head_ok or not self.sampler.config.plain_greedy() or self.boolean_grammar.active or self.span_active or self.dp4a.enabled or self.mmvq.enabled or self.lut.enabled:
+            return self.forward(token, self.generated_tokens < self.max_new_tokens)
+        var remaining = self.max_new_tokens - self.generated_tokens
+        if remaining <= 0:
+            return self.forward(token, False)
+        var drafts = self.spec_drafts(token)
+        if len(drafts) == 0 or self.position + len(drafts) + 1 > self.context_length:
+            return self.forward(token, self.generated_tokens < self.max_new_tokens)
+        var k = len(drafts)
+        var tile = List[Int]()
+        tile.append(token)
+        for d in drafts:
+            tile.append(d)
+        var start_position = self.position
+        var preds = self.verify_tile(tile, k + 1)
+        var a = 0
+        while a < k and preds[a] == tile[a + 1]:
+            a += 1
+        # A stop token inside the accepted span ends the turn exactly
+        # as the plain path would: it becomes the pending prediction
+        # (preds[j-1] == tile[j] by acceptance) and nothing after it
+        # stays committed.
+        var eos_id = self.tokenizer.vocabulary.eos_token_id
+        var turn_id = self.tokenizer.control("<turn|>")
+        var eos_tok = self.tokenizer.control("<eos>")
+        for j in range(1, a + 1):
+            if tile[j] == eos_id or tile[j] == turn_id or tile[j] == eos_tok:
+                a = j - 1
+                break
+        # Token budget: future emissions from this round are the a
+        # accepted drafts plus the bonus/corrected prediction.
+        if a + 1 > remaining:
+            a = remaining - 1
+        var keep = a + 1
+        self.position = start_position + keep
+        for _ in range(k + 1 - keep):
+            _ = self.committed_tokens.pop()
+        self.spec_rounds += 1
+        self.spec_accepted += a
+        self.spec_proposed += k
+        self.spec_queue.clear()
+        self.spec_qpos = 0
+        for j in range(1, a + 1):
+            self.spec_queue.append(tile[j])
+        self.spec_queue.append(preds[a])
+        var first = self.spec_queue[0]
+        self.spec_qpos = 1
+        if self.spec_qpos >= len(self.spec_queue):
+            self.spec_queue.clear()
+            self.spec_qpos = 0
+        return first
+
+    def spec_next_pending(mut self, token: Int) raises -> Int:
+        """Next pending after emitting `token`: drain the verified
+        queue first (those tokens are already committed; forwarding
+        again would double-commit), else speculate or forward."""
+        if self.spec_qpos < len(self.spec_queue):
+            var p = self.spec_queue[self.spec_qpos]
+            self.spec_qpos += 1
+            if self.spec_qpos >= len(self.spec_queue):
+                self.spec_queue.clear()
+                self.spec_qpos = 0
+            return p
+        return self.spec_step(token)
+
+
     def _check_span(mut self, start: Int, count: Int) raises:
         if self.generating:
             raise Error("Cannot arm an image span during generation")
@@ -837,6 +1172,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.max_new_tokens = max_tokens
         self.finish_reason = ""
         self.decoder = RuneStreamDecoder()
+        self.spec_queue.clear()
+        self.spec_qpos = 0
         self.control.start()
         var reuse = 0
         self.reused_prompt_tokens = 0
@@ -909,6 +1246,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.pending_token = -1
         self.finish_reason = "reset"
         self.committed_tokens.clear()
+        self.spec_queue.clear()
+        self.spec_qpos = 0
         self.reset_required = False
         self.boolean_grammar.clear()
         self.clear_image_span()
@@ -1010,6 +1349,19 @@ struct Gemma4CUDASession(ControlledTextSession):
             raise Error("Unsupported native cancellation reason")
         if not self.generating:
             return ""
+        # S-1: tokens verified and committed by a speculation round
+        # but not yet emitted are rolled back before the EOS close,
+        # so the close lands at the plain path's position. The queue's
+        # last element is the uncommitted bonus prediction and is
+        # simply dropped.
+        if self.spec_qpos < len(self.spec_queue):
+            var tail = len(self.spec_queue) - self.spec_qpos
+            if tail > 1:
+                self.position -= tail - 1
+                for _ in range(tail - 1):
+                    _ = self.committed_tokens.pop()
+            self.spec_queue.clear()
+            self.spec_qpos = 0
         # A pending prediction has not yet entered KV/history. Close the actual
         # assistant prefix with its native EOS so the next turn remains valid.
         _ = self.forward(self.tokenizer.vocabulary.eos_token_id, False)
@@ -1050,7 +1402,7 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.generating = False
                 chunk += self.decoder.flush()
             return chunk
-        self.pending_token = self.forward(token, self.generated_tokens < self.max_new_tokens)
+        self.pending_token = self.spec_next_pending(token)
         if self.generated_tokens == self.max_new_tokens:
             _ = self.forward(self.tokenizer.vocabulary.eos_token_id, False)
             self.finish_reason = "length"
