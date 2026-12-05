@@ -158,6 +158,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         # against this serial path by test_gemma4_prefill. Anything else
         # keeps the generic kernel verbatim.
         var t = self.model.tensors[name]
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 != 0:
+            raise Error("K-quant matvec requires columns % 256 == 0")
         var grid = (t.rows * 32 + 127) // 128
         if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
             if t.kind == 12:
@@ -176,6 +178,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.context.enqueue_function[norm_kernel](self.w(), self.a(), Int64(weight), Int64(src), Int64(dst), Int64(width), Int64(groups), Float32(1e-6), scale, grid_dim=(groups * 32 + 127) // 128, block_dim=128)
 
     def element(self, op: Int, src: Int, second: Int, dst: Int, count: Int, scale: Float32 = 1) raises:
+        if op < 0 or op > 4:
+            raise Error("element op outside admitted range 0..4")
         self.context.enqueue_function[element_kernel](self.w(), self.a(), Int64(op), Int64(src), Int64(second), Int64(dst), Int64(count), scale, grid_dim=(count + 127) // 128, block_dim=128)
 
     def embed(self, name: String, token: Int, dst: Int, scale: Float32) raises:
@@ -190,6 +194,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         bit-for-bit); anything else falls back to per-token matvecs at
         each tile base, which is the serial computation verbatim."""
         var t = self.model.tensors[name]
+        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 != 0:
+            raise Error("K-quant tile projection requires columns % 256 == 0")
         var grid = (t.rows + 3) // 4
         if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
             if self.prefill_batch == 16:
