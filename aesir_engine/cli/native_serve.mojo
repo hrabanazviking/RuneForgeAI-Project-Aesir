@@ -18,7 +18,7 @@ from server.local_transport import (OwnedFD, listen_local, accept_local,
                                     accept_local_ready, client_disconnected,
                                     discard_available_input, load_service_key,
                                     receive_head, receive_body, send_local,
-                                    send_native_stream_head, send_stream_head)
+                                    send_native_stream_head, send_stream_head, io_errno, wait_io)
 from server.api import build_http_response, json_escape_string
 from server.service_status import service_liveness, model_readiness
 from server.ollama import (OllamaRequest, OllamaShowRequest, OllamaModelInfo, ollama_version,
@@ -656,6 +656,19 @@ def batch_admissible(request: OllamaRequest) -> Bool:
     return request.sampling.repetition_penalty == 1 and not request.stream
 
 
+# B-1 TRANSPORT NOTE (found bug, recorded in BATCHED_SERVING_SLICE.md):
+# from the batched handler's frame, EVERY called send helper -- the
+# shared send_local, a local copy, an @always_inline copy, and a
+# one-send probe -- fails with EBADF at the send syscall, although
+# the fd verifies open (recv-peek) in the caller and the callee,
+# and the identical send expression written inline in the owning
+# function succeeds. Sends on this surface are therefore written
+# as inline loops at each site (same semantics as send_local:
+# poll writable, drain, retry EINTR/EAGAIN). receive_head /
+# receive_body calls from the same frames are unaffected.
+
+
+
 def batch_handle_client(var client: OwnedFD, port: Int, io_timeout_ms: Int,
         interrupt_fd: Int, model: OllamaModelInfo, model_store: String,
         device_bytes: Int, context: Int,
@@ -673,25 +686,97 @@ def batch_handle_client(var client: OwnedFD, port: Int, io_timeout_ms: Int,
     var deadline = monotonic_milliseconds() + read_deadline_ms
     var head = LocalHTTPHead(receive_head(client.fd, deadline, interrupt_fd), port, "", False)
     if head.status != 200:
-        send_local(client.fd, local_response(head.status, "", True), io_timeout_ms, interrupt_fd)
+        var _sdata0 = local_response(head.status, "", True)
+        var _sbytes0 = _sdata0.as_bytes()
+        var _soff0 = 0
+        var _sdead0 = monotonic_milliseconds() + io_timeout_ms
+        while _soff0 < len(_sbytes0):
+            wait_io(client.fd, 4, _sdead0, interrupt_fd)
+            var _sn0 = external_call["send", Int64](client.fd, _sbytes0.unsafe_ptr().unsafe_offset(_soff0).unsafe_bitcast[Int8](), len(_sbytes0) - _soff0, 16384)
+            if _sn0 < 0 and (io_errno() == 4 or io_errno() == 11):
+                continue
+            if _sn0 <= 0:
+                raise Error("Client closed during HTTP response")
+            _soff0 += Int(_sn0)
+        _ = _sbytes0
         return False
     if head.method == "GET" and head.path == "/api/version":
-        send_local(client.fd, local_response(200, ollama_version(), True), io_timeout_ms, interrupt_fd)
+        var _sdata1 = local_response(200, ollama_version(), True)
+        var _sbytes1 = _sdata1.as_bytes()
+        var _soff1 = 0
+        var _sdead1 = monotonic_milliseconds() + io_timeout_ms
+        while _soff1 < len(_sbytes1):
+            wait_io(client.fd, 4, _sdead1, interrupt_fd)
+            var _sn1 = external_call["send", Int64](client.fd, _sbytes1.unsafe_ptr().unsafe_offset(_soff1).unsafe_bitcast[Int8](), len(_sbytes1) - _soff1, 16384)
+            if _sn1 < 0 and (io_errno() == 4 or io_errno() == 11):
+                continue
+            if _sn1 <= 0:
+                raise Error("Client closed during HTTP response")
+            _soff1 += Int(_sn1)
+        _ = _sbytes1
         return False
     if head.method == "GET" and head.path == "/api/tags":
-        send_local(client.fd, local_response(200, ollama_catalog_tags(ollama_catalog_models(model_store, model)), True), io_timeout_ms, interrupt_fd)
+        var _sdata2 = local_response(200, ollama_catalog_tags(ollama_catalog_models(model_store, model)), True)
+        var _sbytes2 = _sdata2.as_bytes()
+        var _soff2 = 0
+        var _sdead2 = monotonic_milliseconds() + io_timeout_ms
+        while _soff2 < len(_sbytes2):
+            wait_io(client.fd, 4, _sdead2, interrupt_fd)
+            var _sn2 = external_call["send", Int64](client.fd, _sbytes2.unsafe_ptr().unsafe_offset(_soff2).unsafe_bitcast[Int8](), len(_sbytes2) - _soff2, 16384)
+            if _sn2 < 0 and (io_errno() == 4 or io_errno() == 11):
+                continue
+            if _sn2 <= 0:
+                raise Error("Client closed during HTTP response")
+            _soff2 += Int(_sn2)
+        _ = _sbytes2
         return False
     if head.method == "GET" and head.path == "/api/ps":
-        send_local(client.fd, local_response(200, ollama_ps(model, device_bytes, context), True), io_timeout_ms, interrupt_fd)
+        var _sdata3 = local_response(200, ollama_ps(model, device_bytes, context), True)
+        var _sbytes3 = _sdata3.as_bytes()
+        var _soff3 = 0
+        var _sdead3 = monotonic_milliseconds() + io_timeout_ms
+        while _soff3 < len(_sbytes3):
+            wait_io(client.fd, 4, _sdead3, interrupt_fd)
+            var _sn3 = external_call["send", Int64](client.fd, _sbytes3.unsafe_ptr().unsafe_offset(_soff3).unsafe_bitcast[Int8](), len(_sbytes3) - _soff3, 16384)
+            if _sn3 < 0 and (io_errno() == 4 or io_errno() == 11):
+                continue
+            if _sn3 <= 0:
+                raise Error("Client closed during HTTP response")
+            _soff3 += Int(_sn3)
+        _ = _sbytes3
         return False
     if head.method == "POST" and (head.path == "/api/generate" or head.path == "/api/chat"):
         var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
         var request = OllamaRequest(raw, sampling_defaults, system_defaults if has_system_defaults else "")
         if not ollama_model_matches(request.model, model.name):
-            send_local(client.fd, local_response(404, "", True), io_timeout_ms, interrupt_fd)
+            var _sdata4 = local_response(404, "", True)
+            var _sbytes4 = _sdata4.as_bytes()
+            var _soff4 = 0
+            var _sdead4 = monotonic_milliseconds() + io_timeout_ms
+            while _soff4 < len(_sbytes4):
+                wait_io(client.fd, 4, _sdead4, interrupt_fd)
+                var _sn4 = external_call["send", Int64](client.fd, _sbytes4.unsafe_ptr().unsafe_offset(_soff4).unsafe_bitcast[Int8](), len(_sbytes4) - _soff4, 16384)
+                if _sn4 < 0 and (io_errno() == 4 or io_errno() == 11):
+                    continue
+                if _sn4 <= 0:
+                    raise Error("Client closed during HTTP response")
+                _soff4 += Int(_sn4)
+            _ = _sbytes4
             return False
         if (head.path == "/api/generate" and request.has_messages) or (head.path == "/api/chat" and not request.has_messages) or (head.path == "/api/generate" and not request.has_prompt):
-            send_local(client.fd, local_response(400, "", True), io_timeout_ms, interrupt_fd)
+            var _sdata5 = local_response(400, "", True)
+            var _sbytes5 = _sdata5.as_bytes()
+            var _soff5 = 0
+            var _sdead5 = monotonic_milliseconds() + io_timeout_ms
+            while _soff5 < len(_sbytes5):
+                wait_io(client.fd, 4, _sdead5, interrupt_fd)
+                var _sn5 = external_call["send", Int64](client.fd, _sbytes5.unsafe_ptr().unsafe_offset(_soff5).unsafe_bitcast[Int8](), len(_sbytes5) - _soff5, 16384)
+                if _sn5 < 0 and (io_errno() == 4 or io_errno() == 11):
+                    continue
+                if _sn5 <= 0:
+                    raise Error("Client closed during HTTP response")
+                _soff5 += Int(_sn5)
+            _ = _sbytes5
             return False
         require_loaded_context(request.num_ctx, context)
         if batch_admissible(request) and (not have_seed or batch_sampling_equal(request.sampling, seed_sampling)):
@@ -703,7 +788,19 @@ def batch_handle_client(var client: OwnedFD, port: Int, io_timeout_ms: Int,
             return False
         held.append(HeldOllamaRequest(client^, head.path, request^))
         return False
-    send_local(client.fd, local_response(404, "", True), io_timeout_ms, interrupt_fd)
+    var _sdata6 = local_response(404, "", True)
+    var _sbytes6 = _sdata6.as_bytes()
+    var _soff6 = 0
+    var _sdead6 = monotonic_milliseconds() + io_timeout_ms
+    while _soff6 < len(_sbytes6):
+        wait_io(client.fd, 4, _sdead6, interrupt_fd)
+        var _sn6 = external_call["send", Int64](client.fd, _sbytes6.unsafe_ptr().unsafe_offset(_soff6).unsafe_bitcast[Int8](), len(_sbytes6) - _soff6, 16384)
+        if _sn6 < 0 and (io_errno() == 4 or io_errno() == 11):
+            continue
+        if _sn6 <= 0:
+            raise Error("Client closed during HTTP response")
+        _soff6 += Int(_sn6)
+    _ = _sbytes6
     return False
 
 
@@ -756,9 +853,8 @@ def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
             var client = next.detach()
             try:
                 seeded = batch_handle_client(client^, port, io_timeout_ms, interrupt_fd, model, model_store, device_bytes, context, sampling_defaults, system_defaults, has_system_defaults, io_timeout_ms, session, token_limit, timeout_ms, round_slots, held, NativeSamplingConfig(), False)
-            except:
-                print("[batch] seed read failed; client dropped")
-                _ = external_call["fflush", Int32](Int(0))
+            except error:
+                print("[batch] seed read failed: " + String(error))
         if not seeded:
             break
         var grace_end = monotonic_milliseconds() + 1500
@@ -770,9 +866,8 @@ def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
             var seed_sampling = round_slots[0].request.sampling.copy()
             try:
                 _ = batch_handle_client(client^, port, io_timeout_ms, interrupt_fd, model, model_store, device_bytes, context, sampling_defaults, system_defaults, has_system_defaults, min(io_timeout_ms, 2000), session, token_limit, timeout_ms, round_slots, held, seed_sampling, True)
-            except:
+            except error:
                 print("[batch] grace read failed; client dropped")
-                _ = external_call["fflush", Int32](Int(0))
         var hi = 0
         while hi < len(held) and len(round_slots) < batch_size:
             if batch_admissible(held[hi].request) and batch_sampling_equal(held[hi].request.sampling, round_slots[0].request.sampling):
@@ -783,7 +878,6 @@ def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
         var round_start = monotonic_milliseconds()
         var n = len(round_slots)
         print("[batch] round size=" + String(n) + " of max " + String(batch_size))
-        _ = external_call["fflush", Int32](Int(0))
         try:
             session.reset()
             session.configure_sampling(round_slots[0].request.sampling)
@@ -812,7 +906,19 @@ def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
                 else:
                     body = ollama_chat_response(model.name, outcomes[j].answer, outcomes[j].finish_reason, outcomes[j].prompt_tokens, outcomes[j].generated_tokens, elapsed)
                 try:
-                    send_local(round_slots[j].client.fd, local_response(status, body, True), io_timeout_ms, interrupt_fd)
+                    var _sdata7 = local_response(status, body, True)
+                    var _sbytes7 = _sdata7.as_bytes()
+                    var _soff7 = 0
+                    var _sdead7 = monotonic_milliseconds() + io_timeout_ms
+                    while _soff7 < len(_sbytes7):
+                        wait_io(round_slots[j].client.fd, 4, _sdead7, interrupt_fd)
+                        var _sn7 = external_call["send", Int64](round_slots[j].client.fd, _sbytes7.unsafe_ptr().unsafe_offset(_soff7).unsafe_bitcast[Int8](), len(_sbytes7) - _soff7, 16384)
+                        if _sn7 < 0 and (io_errno() == 4 or io_errno() == 11):
+                            continue
+                        if _sn7 <= 0:
+                            raise Error("Client closed during HTTP response")
+                        _soff7 += Int(_sn7)
+                    _ = _sbytes7
                 except:
                     print("[batch] response not delivered slot=" + String(j))
             print("[batch] round done elapsed_ms=" + String(elapsed))
@@ -820,7 +926,19 @@ def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
             print("[batch] round failed: " + String(error))
             for j in range(n):
                 try:
-                    send_local(round_slots[j].client.fd, local_response(500, "", True), io_timeout_ms, interrupt_fd)
+                    var _sdata8 = local_response(500, "", True)
+                    var _sbytes8 = _sdata8.as_bytes()
+                    var _soff8 = 0
+                    var _sdead8 = monotonic_milliseconds() + io_timeout_ms
+                    while _soff8 < len(_sbytes8):
+                        wait_io(round_slots[j].client.fd, 4, _sdead8, interrupt_fd)
+                        var _sn8 = external_call["send", Int64](round_slots[j].client.fd, _sbytes8.unsafe_ptr().unsafe_offset(_soff8).unsafe_bitcast[Int8](), len(_sbytes8) - _soff8, 16384)
+                        if _sn8 < 0 and (io_errno() == 4 or io_errno() == 11):
+                            continue
+                        if _sn8 <= 0:
+                            raise Error("Client closed during HTTP response")
+                        _soff8 += Int(_sn8)
+                    _ = _sbytes8
                 except:
                     pass
         _ = external_call["fflush", Int32](Int(0))
@@ -855,21 +973,67 @@ def batch_serve_single(mut session: Gemma4CUDASession, var slot: HeldOllamaReque
                 status = 413
                 break
             if slot.request.stream and chunk.byte_length() > 0:
-                send_local(slot.client.fd,
-                    ollama_generate_chunk(model.name, chunk) if slot.path == "/api/generate" else ollama_chat_chunk(model.name, chunk),
-                    io_timeout_ms, interrupt_fd)
+                var _sdata9 = ollama_generate_chunk(model.name, chunk) if slot.path == "/api/generate" else ollama_chat_chunk(model.name, chunk)
+                var _sbytes9 = _sdata9.as_bytes()
+                var _soff9 = 0
+                var _sdead9 = monotonic_milliseconds() + io_timeout_ms
+                while _soff9 < len(_sbytes9):
+                    wait_io(slot.client.fd, 4, _sdead9, interrupt_fd)
+                    var _sn9 = external_call["send", Int64](slot.client.fd, _sbytes9.unsafe_ptr().unsafe_offset(_soff9).unsafe_bitcast[Int8](), len(_sbytes9) - _soff9, 16384)
+                    if _sn9 < 0 and (io_errno() == 4 or io_errno() == 11):
+                        continue
+                    if _sn9 <= 0:
+                        raise Error("Client closed during HTTP response")
+                    _soff9 += Int(_sn9)
+                _ = _sbytes9
         var state = session.status()
         if state.finish_reason == "timeout":
             status = 504
         var elapsed = monotonic_milliseconds() - start
         var body = ollama_generate_response(model.name, "" if slot.request.stream else answer, state.finish_reason, state.prompt_tokens, state.generated_tokens, elapsed) if slot.path == "/api/generate" else ollama_chat_response(model.name, "" if slot.request.stream else answer, state.finish_reason, state.prompt_tokens, state.generated_tokens, elapsed)
         if slot.request.stream:
-            send_local(slot.client.fd, body + "\n", io_timeout_ms, interrupt_fd)
+            var _sdata10 = body + "\n"
+            var _sbytes10 = _sdata10.as_bytes()
+            var _soff10 = 0
+            var _sdead10 = monotonic_milliseconds() + io_timeout_ms
+            while _soff10 < len(_sbytes10):
+                wait_io(slot.client.fd, 4, _sdead10, interrupt_fd)
+                var _sn10 = external_call["send", Int64](slot.client.fd, _sbytes10.unsafe_ptr().unsafe_offset(_soff10).unsafe_bitcast[Int8](), len(_sbytes10) - _soff10, 16384)
+                if _sn10 < 0 and (io_errno() == 4 or io_errno() == 11):
+                    continue
+                if _sn10 <= 0:
+                    raise Error("Client closed during HTTP response")
+                _soff10 += Int(_sn10)
+            _ = _sbytes10
         else:
-            send_local(slot.client.fd, local_response(status, body, True), io_timeout_ms, interrupt_fd)
+            var _sdata11 = local_response(status, body, True)
+            var _sbytes11 = _sdata11.as_bytes()
+            var _soff11 = 0
+            var _sdead11 = monotonic_milliseconds() + io_timeout_ms
+            while _soff11 < len(_sbytes11):
+                wait_io(slot.client.fd, 4, _sdead11, interrupt_fd)
+                var _sn11 = external_call["send", Int64](slot.client.fd, _sbytes11.unsafe_ptr().unsafe_offset(_soff11).unsafe_bitcast[Int8](), len(_sbytes11) - _soff11, 16384)
+                if _sn11 < 0 and (io_errno() == 4 or io_errno() == 11):
+                    continue
+                if _sn11 <= 0:
+                    raise Error("Client closed during HTTP response")
+                _soff11 += Int(_sn11)
+            _ = _sbytes11
     except:
         try:
-            send_local(slot.client.fd, local_response(500, "", True), io_timeout_ms, interrupt_fd)
+            var _sdata12 = local_response(500, "", True)
+            var _sbytes12 = _sdata12.as_bytes()
+            var _soff12 = 0
+            var _sdead12 = monotonic_milliseconds() + io_timeout_ms
+            while _soff12 < len(_sbytes12):
+                wait_io(slot.client.fd, 4, _sdead12, interrupt_fd)
+                var _sn12 = external_call["send", Int64](slot.client.fd, _sbytes12.unsafe_ptr().unsafe_offset(_soff12).unsafe_bitcast[Int8](), len(_sbytes12) - _soff12, 16384)
+                if _sn12 < 0 and (io_errno() == 4 or io_errno() == 11):
+                    continue
+                if _sn12 <= 0:
+                    raise Error("Client closed during HTTP response")
+                _soff12 += Int(_sn12)
+            _ = _sbytes12
         except:
             pass
     _ = slot.client.fd
