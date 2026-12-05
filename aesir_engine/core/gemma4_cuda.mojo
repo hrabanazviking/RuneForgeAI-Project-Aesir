@@ -7,7 +7,7 @@ from loader.tokenizer import RuneStreamDecoder
 from core.gemma4_profile import Gemma4Profile, gemma4_profile_for, validate_gemma4
 from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
-from core.cuda_upload import upload_cuda_bytes
+from core.cuda_upload import upload_cuda_bytes, upload_cuda_bytes_at
 from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel, block_matvec_kernel, block_matvec_kernel_sched, batch_head_kernel
 from core.dp4a_config import Dp4aConfig
@@ -15,6 +15,8 @@ from core.mmvq_config import MmvqConfig
 from core.lut_config import LutConfig
 from core.flash_config import FlashConfig
 from core.census_config import CensusConfig
+from core.vram_diet_config import VramDietConfig
+from core.packed_quantization import packed_value
 from core.spec_config import SpecConfig
 from core.flash_attention import flash_attention_kernel, flash_combine_kernel, flash_split_count, FlashFloats
 from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
@@ -94,6 +96,10 @@ struct Gemma4CUDASession(ControlledTextSession):
     var flash: FlashConfig
     var spec: SpecConfig
     var census: CensusConfig
+    var diet: VramDietConfig
+    var diet_ple_offset: Int
+    var diet_ple_bytes: Int
+    var diet_host: HostBuffer[DType.float32]
     var spec_logits: DeviceBuffer[DType.float32]
     var spec_head_ok: Bool
     var spec_queue: List[Int]
@@ -138,7 +144,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                  lut: LutConfig = LutConfig(),
                  flash: FlashConfig = FlashConfig(),
                  spec: SpecConfig = SpecConfig(),
-                 census: CensusConfig = CensusConfig()) raises:
+                 census: CensusConfig = CensusConfig(),
+                 diet: VramDietConfig = VramDietConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
@@ -152,6 +159,10 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.spec = spec
         census.validate()
         self.census = census
+        diet.validate()
+        self.diet = diet
+        self.diet_ple_offset = -1
+        self.diet_ple_bytes = 0
         self.spec_queue = List[Int]()
         self.spec_qpos = 0
         self.spec_rounds = 0
@@ -191,6 +202,20 @@ struct Gemma4CUDASession(ControlledTextSession):
             admitted_context = self.profile.context_cap
         validate_gemma4(self.model, self.profile, admitted_context)
         self.tokenizer = Gemma4Tokenizer(self.model)
+        if self.diet.enabled:
+            if "per_layer_token_embd.weight" not in self.model.tensors:
+                raise Error("vram-diet: model carries no per_layer_token_embd.weight lookup tensor")
+            var ple = self.model.tensors["per_layer_token_embd.weight"]
+            self.diet_ple_offset = ple.offset
+            self.diet_ple_bytes = ple.byte_count
+            var names = List[String]()
+            for key in self.model.tensors.keys():
+                names.append(key)
+            for name in names:
+                var t = self.model.tensors[name]
+                if t.offset > self.diet_ple_offset:
+                    t.offset -= self.diet_ple_bytes
+                    self.model.tensors[name] = t
         self.context_length = admitted_context
         self.position = 0
         self.healthy = True
@@ -220,9 +245,11 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.context = DeviceContext(device_index, api="cuda")
         if self.context.api() != "cuda" or not self.context.is_compatible():
             raise Error("A compatible NVIDIA CUDA device is required; no CPU fallback")
-        var memory = gemma4_profile_memory_plan(Int(self.model.source.file_size), admitted_context, self.profile)
+        var device_weights_bytes = Int(self.model.source.file_size) - self.diet_ple_bytes
+        var memory = gemma4_profile_memory_plan(device_weights_bytes, admitted_context, self.profile)
         memory.admit_observed(Int(self.context.get_memory_info()[0]), reserve_bytes)
-        self.weights = self.context.enqueue_create_buffer[DType.uint8](Int(self.model.source.file_size))
+        self.weights = self.context.enqueue_create_buffer[DType.uint8](device_weights_bytes)
+        self.diet_host = self.context.enqueue_create_host_buffer[DType.float32](self.model.tensors["per_layer_token_embd.weight"].columns if self.diet.enabled else 1)
         self.activations = self.context.enqueue_create_buffer[DType.float32](self.partials_offset + self.profile.attention_heads * (64 if self.flash.enabled else 32) * 512)
         self.rot_q = self.context.enqueue_create_buffer[DType.uint8](1)
         self.rot_s = self.context.enqueue_create_buffer[DType.float32](1)
@@ -273,9 +300,18 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.spec_view = self.context.enqueue_create_buffer[DType.float32](view_total)
         # One initial upload. No layer weights or KV are staged through the CPU
         # during prefill or decoding. The staging allocation dies after sync.
-        var staging_bytes = upload_cuda_bytes(self.context, self.weights,
-            self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description() + "; " + self.census.description())
+        var staging_bytes = 0
+        if self.diet.enabled:
+            var host_base = self.model.source.mmap_ptr.unsafe_bitcast[UInt8]()
+            staging_bytes = upload_cuda_bytes_at(self.context, self.weights, 0,
+                host_base, self.diet_ple_offset)
+            var tail = Int(self.model.source.file_size) - (self.diet_ple_offset + self.diet_ple_bytes)
+            _ = upload_cuda_bytes_at(self.context, self.weights, self.diet_ple_offset,
+                host_base.unsafe_offset(self.diet_ple_offset + self.diet_ple_bytes), tail)
+        else:
+            staging_bytes = upload_cuda_bytes(self.context, self.weights,
+                self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(device_weights_bytes) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description() + "; " + self.census.description() + "; " + self.diet.description() + "; ple_host_bytes=" + String(self.diet_ple_bytes))
         if self.lut.enabled:
             self.build_lut_coef()
 
@@ -558,6 +594,21 @@ struct Gemma4CUDASession(ControlledTextSession):
 
     def embed(self, name: String, token: Int, dst: Int, scale: Float32) raises:
         var t = self.model.tensors[name]
+        if self.diet.enabled and name == "per_layer_token_embd.weight":
+            # V-1 host gather: the PLE row never left the host mmap.
+            # packed_value is the device kernel's own arithmetic, applied
+            # per element with no reduction, so gathered values are
+            # bit-identical to the device path. The dedicated pinned
+            # buffer is synchronised before reuse (one gather per token
+            # at most on every caller path).
+            var host_w = Bytes(unsafe_from_address=Int(self.model.source.mmap_ptr.unsafe_bitcast[UInt8]()))
+            var hp = self.diet_host.unsafe_ptr()
+            for i in range(t.columns):
+                hp.unsafe_store(i, packed_value(host_w, t.offset, t.kind, token * t.columns + i) * scale)
+            var view = self.activations.create_sub_buffer[DType.float32](dst, t.columns)
+            view.enqueue_copy_from(self.diet_host.unsafe_ptr())
+            self.context.synchronize()
+            return
         self.context.enqueue_function[embedding_kernel](self.w(), self.a(), Int64(t.offset), Int64(t.kind), Int64(t.columns), Int64(token), Int64(dst), scale, grid_dim=(t.columns + 127) // 128, block_dim=128)
 
     def project_tile(self, name: String, src: Int, dst: Int) raises:
