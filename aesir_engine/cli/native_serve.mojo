@@ -90,7 +90,8 @@ struct GenerateRequest:
 
 
 def local_response(code: Int, body: String, ollama: Bool = False,
-                   content_type: String = "application/json") -> String:
+                   content_type: String = "application/json",
+                   preserve_body: Bool = False) -> String:
     var reason = String("Error")
     if code == 200:
         reason = "OK"
@@ -121,7 +122,7 @@ def local_response(code: Int, body: String, ollama: Bool = False,
     elif code == 504:
         reason = "Gateway Timeout"
     var payload = body
-    if code != 200:
+    if code != 200 and not preserve_body:
         if ollama:
             payload = "{\"error\":\"" + reason + "\"}"
         else:
