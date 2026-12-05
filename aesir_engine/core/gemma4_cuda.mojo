@@ -9,11 +9,12 @@ from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
 from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
-from core.packed_projection import four_matvec_kernel, block_matvec_kernel, batch_head_kernel
+from core.packed_projection import four_matvec_kernel, block_matvec_kernel, block_matvec_kernel_sched, batch_head_kernel
 from core.dp4a_config import Dp4aConfig
 from core.mmvq_config import MmvqConfig
 from core.lut_config import LutConfig
 from core.flash_config import FlashConfig
+from core.census_config import CensusConfig
 from core.spec_config import SpecConfig
 from core.flash_attention import flash_attention_kernel, flash_combine_kernel, flash_split_count, FlashFloats
 from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
@@ -92,6 +93,7 @@ struct Gemma4CUDASession(ControlledTextSession):
     var lut: LutConfig
     var flash: FlashConfig
     var spec: SpecConfig
+    var census: CensusConfig
     var spec_logits: DeviceBuffer[DType.float32]
     var spec_head_ok: Bool
     var spec_queue: List[Int]
@@ -135,7 +137,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                  mmvq: MmvqConfig = MmvqConfig(),
                  lut: LutConfig = LutConfig(),
                  flash: FlashConfig = FlashConfig(),
-                 spec: SpecConfig = SpecConfig()) raises:
+                 spec: SpecConfig = SpecConfig(),
+                 census: CensusConfig = CensusConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
@@ -147,6 +150,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.flash = flash
         spec.validate()
         self.spec = spec
+        census.validate()
+        self.census = census
         self.spec_queue = List[Int]()
         self.spec_qpos = 0
         self.spec_rounds = 0
@@ -270,7 +275,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description() + "; " + self.census.description())
         if self.lut.enabled:
             self.build_lut_coef()
 
@@ -300,7 +305,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 != 0:
             raise Error("K-quant matvec requires columns % 256 == 0")
         var grid = (t.rows * 32 + 127) // 128
-        if (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
+        if self.census.enabled and t.columns % 256 == 0 and ((t.kind == 14 and t.columns == 1536 and t.rows == 256) or (t.kind == 12 and ((t.columns == 2048 and t.rows == 1536) or (t.columns == 1536 and t.rows == 6144) or (t.columns == 6144 and t.rows == 1536)))):
+            # C-1 census winner (bitwise-identical, paired-confirmed):
+            # sched kernel, rpw 1, unroll 2, block_dim 128, exact shapes only.
+            if t.kind == 14:
+                self.context.enqueue_function[block_matvec_kernel_sched[14, 1, 2]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+            else:
+                self.context.enqueue_function[block_matvec_kernel_sched[12, 1, 2]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        elif (t.kind == 12 or t.kind == 13 or t.kind == 14) and t.columns % 256 == 0:
             if t.kind == 12:
                 self.context.enqueue_function[block_matvec_kernel[12]](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
             elif t.kind == 13:

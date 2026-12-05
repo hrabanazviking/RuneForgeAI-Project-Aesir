@@ -1,6 +1,6 @@
 """Native loopback HTTP orchestration over the serialized CUDA contract."""
 from std.ffi import external_call
-from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec, LutConfig, lut_config_from_spec, FlashConfig, flash_config_from_spec, SpecConfig, spec_config_from_spec,
+from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec, LutConfig, lut_config_from_spec, FlashConfig, flash_config_from_spec, SpecConfig, spec_config_from_spec, CensusConfig, census_config_from_spec,
                    NativeSamplingConfig, ControlledTextSession, GenerationControl,
                    choose_native_cuda_plan, bounded_decimal, monotonic_milliseconds,
                    llama3_memory_plan)
@@ -654,6 +654,7 @@ def dispatch_native_serve(args: List[String]) raises:
     var lut = LutConfig()
     var flash = FlashConfig()
     var spec = SpecConfig()
+    var census = CensusConfig()
     var system = String("")
     var show_settings = False
     var config_path = String("")
@@ -714,6 +715,8 @@ def dispatch_native_serve(args: List[String]) raises:
             lut = lut_config_from_spec(value)
         elif flag == "--flash":
             flash = flash_config_from_spec(value)
+        elif flag == "--census":
+            census = census_config_from_spec(value)
         elif flag == "--spec":
             spec = spec_config_from_spec(value)
         elif flag == "--prefill-batch":
@@ -790,7 +793,7 @@ def dispatch_native_serve(args: List[String]) raises:
         var session = Llama3CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, prefill_batch)
         serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, llama3_memory_plan(Int(model_size), plan.context_length, session.profile, session.prefill_batch).device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, session.prefill_batch)
     else:
-        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a, mmvq, lut, flash, spec)
+        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a, mmvq, lut, flash, spec, census)
         serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
     _ = interrupts
     _ = blob_lease
