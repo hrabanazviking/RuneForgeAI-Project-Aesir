@@ -6,11 +6,13 @@ from aesir import (Gemma4CUDASession, Llama3CUDASession,
                    llama3_memory_plan)
 from cli.hardware import parse_device_index, parse_reserve_bytes
 from core.sampling_options import with_sampling_option
+from core.tool_use import parse_gemma_zero_arg_call
 from cli.sampling import sampling_option_name
 from cli.native_settings import resolve_native_settings, native_settings_json, load_native_config, native_config_sampling
 from cli.interrupts import ChatInterrupts
-from cli.model_reference import resolve_model_reference
+from cli.model_reference import resolve_model_reference, lease_resolved_model
 from cli.storage import DurableModelStore
+from cli.service_lifecycle import register_service
 from server.local_protocol import FlatJSON, LocalHTTPHead, resolve_request_token_limit, require_loaded_context
 from server.local_transport import (OwnedFD, listen_local, accept_local,
                                     accept_local_ready, client_disconnected,
@@ -18,6 +20,7 @@ from server.local_transport import (OwnedFD, listen_local, accept_local,
                                     receive_head, receive_body, send_local,
                                     send_native_stream_head, send_stream_head)
 from server.api import build_http_response, json_escape_string
+from server.service_status import service_liveness, model_readiness
 from server.ollama import (OllamaRequest, OllamaShowRequest, OllamaModelInfo, ollama_version,
                            ollama_catalog_tags, ollama_show, ollama_ps,
                            ollama_generate_response, ollama_chat_response,
@@ -154,8 +157,16 @@ struct PendingClient:
 
 def admit_pending(listener: Int32, mut pending: List[PendingClient],
                   queue_limit: Int, queue_timeout_ms: Int, io_timeout_ms: Int,
-                  interrupt_fd: Int, ollama: Bool) raises:
-    """FIFO admission at decoder boundaries, with bounded work per probe."""
+                  interrupt_fd: Int, ollama: Bool,
+                  expired_undelivered: Int = 0) raises -> Int:
+    """FIFO admission at decoder boundaries, with bounded work per probe.
+
+    Counts expired-slot 503 sends that fail to deliver and reports
+    "[queue expired_undelivered=N]" after the sweep when N > 0. The running
+    count is returned so callers may thread it back in across sweeps; the
+    default keeps all existing call sites compatible.
+    """
+    var undelivered = expired_undelivered
     var index = 0
     while index < len(pending):
         if client_disconnected(pending[index].client.fd):
@@ -167,11 +178,13 @@ def admit_pending(listener: Int32, mut pending: List[PendingClient],
                 send_local(pending[index].client.fd, local_response(503, "", ollama),
                            min(io_timeout_ms, 500), interrupt_fd)
             except:
-                pass
+                undelivered += 1
             _ = pending.pop(index)
             print("[queue expired]")
         else:
             index += 1
+    if undelivered > 0:
+        print("[queue expired_undelivered=" + String(undelivered) + "]")
     for _ in range(16):
         var fd = accept_local_ready(listener)
         if fd < 0:
@@ -190,6 +203,7 @@ def admit_pending(listener: Int32, mut pending: List[PendingClient],
             pending.append(PendingClient(incoming^, monotonic_milliseconds()))
             print("[queue admitted depth=" + String(len(pending)) + "]")
         _ = external_call["fflush", Int32](Int(0))
+    return undelivered
 
 
 def next_client(listener: Int32, mut pending: List[PendingClient],
@@ -205,24 +219,23 @@ def ollama_model_matches(requested: String, loaded: String) -> Bool:
 
 def ollama_catalog_models(model_store: String,
                           loaded: OllamaModelInfo) raises -> List[OllamaModelInfo]:
-    """Lists runnable blob manifests while preserving exact loaded-model facts."""
+    """Read the current registered weight manifests, not a startup snapshot."""
     var models = List[OllamaModelInfo]()
-    var found_loaded = False
     for manifest in DurableModelStore(model_store).list_models():
         var name = manifest.name + ":" + manifest.tag
-        if name == loaded.name:
-            models.append(loaded)
-            found_loaded = True
-        elif manifest.digest.startswith("sha256:") and manifest.size_bytes > 0:
+        if manifest.digest.startswith("sha256:") and manifest.size_bytes > 0:
+            var same_resident_blob = (name == loaded.name and
+                                      manifest.digest == loaded.digest and
+                                      manifest.size_bytes == loaded.size_bytes)
             models.append(OllamaModelInfo(
                 name, manifest.digest, manifest.size_bytes,
                 manifest.quantization,
                 manifest.modified_time if manifest.modified_time != "unknown"
                     else "1970-01-01T00:00:00Z",
-                manifest.modelfile_content, "unknown", "unknown",
+                manifest.modelfile_content,
+                loaded.family if same_resident_blob else "unknown",
+                loaded.parameter_size if same_resident_blob else "unknown",
             ))
-    if not found_loaded:
-        models.append(loaded)
     return models^
 
 
@@ -233,16 +246,46 @@ def openai_catalog_names(catalog: List[OllamaModelInfo]) -> List[String]:
     return names^
 
 
+# Long-prompt watching (Janas road J-059) -- host contract for
+# this server surface. The progress account lives in
+# core/prompt_progress.mojo: plan_prompt_progress() states a
+# prompt read's shape under the pre-registered discipline
+# (watched iff >= 1024 prompt tokens AND >= 4 chunks;
+# boundary-only records; a 10% step throttle, at most 10
+# records per read; the final 100% record exactly once),
+# progress_record() states one chunk boundary (the caller's
+# monotonic elapsed ms rides as the O2 timestamp), and
+# render_progress_event() renders one record as the flat JSON
+# object a streaming route sends as one NDJSON line (native /
+# Ollama routes) or one SSE data payload (OpenAI route)
+# between the stream head and the first generated chunk.
+# The wiring this contract names: the session gains a
+# progress sink that serve_loaded supplies before begin_turn;
+# the session's begin_turn loop takes one record per boundary
+# (width 1, or 4 on the admitted tile) and hands emitted
+# records to the sink; the route sends each event as it
+# arrives, BEFORE the decode loop. That wiring does NOT exist
+# yet and this slice does not fake it: today begin_turn blocks
+# for the whole read, the stream head on every route is sent
+# only after it returns, and the only prefill figure served
+# is the native route's after-the-fact timings_ms total -- a
+# streaming client sits in silence for the whole read, which
+# is exactly the gap J-059 names and J-107 builds against
+# this contract. See docs/janas/J059_LONG_PROMPT_WATCHING.md.
+
+
 def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: String,
         profile: String, context: Int, token_limit: Int, timeout_ms: Int,
         io_timeout_ms: Int, interrupt_fd: Int, ollama: Bool,
-        model: OllamaModelInfo, catalog: List[OllamaModelInfo],
+        model: OllamaModelInfo, model_store: String, loaded_from_catalog: Bool,
         device_bytes: Int, sampling_defaults: NativeSamplingConfig = NativeSamplingConfig(),
         system_defaults: String = "", has_system_defaults: Bool = False,
         queue_limit: Int = 4, queue_timeout_ms: Int = 30000,
         prefix_cache: Bool = False, prefill_batch: Int = 1) raises:
     sampling_defaults.validate()
     var listener = listen_local(port)
+    var owner = register_service(model_store, port, model.name, model.digest,
+                                 "ollama" if ollama else "native")
     var stop = GenerationControl(0, interrupt_fd)
     var sequence = 0
     var pending = List[PendingClient]()
@@ -273,6 +316,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
             var receiving = True
             var generation_started = False
             var response_started = False
+            var preserve_status_body = False
             var stream_kind = String("")
             try:
                 var deadline = start + io_timeout_ms
@@ -282,7 +326,9 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                     if ollama and head.method == "GET" and head.path == "/api/version":
                         body = ollama_version()
                     elif ollama and head.method == "GET" and head.path == "/api/tags":
-                        body = ollama_catalog_tags(catalog)
+                        status = 503
+                        body = ollama_catalog_tags(ollama_catalog_models(model_store, model))
+                        status = 200
                     elif ollama and head.method == "GET" and head.path == "/api/ps":
                         body = ollama_ps(model, device_bytes, context)
                     elif ollama and head.method == "POST" and head.path == "/api/show":
@@ -290,11 +336,19 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                         var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
                         receiving = False
                         var request = OllamaShowRequest(raw)
-                        if not ollama_model_matches(request.model, model.name):
+                        status = 503
+                        var shown = False
+                        for listed in ollama_catalog_models(model_store, model):
+                            if ollama_model_matches(request.model, listed.name):
+                                var resident = (listed.name == model.name and
+                                                listed.digest == model.digest and
+                                                listed.size_bytes == model.size_bytes)
+                                body = ollama_show(listed, context if resident else 0, resident)
+                                status = 200
+                                shown = True
+                                break
+                        if not shown:
                             status = 404
-                        else:
-                            body = ollama_show(model, context)
-                            status = 200
                     elif ollama and head.method == "POST" and (head.path == "/api/generate" or head.path == "/api/chat"):
                         status = 400
                         var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
@@ -330,7 +384,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                                 send_stream_head(client.fd, "application/x-ndjson", io_timeout_ms, interrupt_fd)
                             while session.status().generating:
                                 var chunk = session.next_chunk()
-                                admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
+                                _ = admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
                                 answer += chunk
                                 if answer.byte_length() > 1048576:
                                     _ = session.cancel()
@@ -354,9 +408,15 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                                 send_local(client.fd, body + "\n", io_timeout_ms, interrupt_fd)
                             status = 200
                     elif head.method == "GET" and head.path == "/v1/models":
+                        status = 503
+                        var current_catalog = ollama_catalog_models(model_store, model)
+                        var names = openai_catalog_names(current_catalog)
+                        if not loaded_from_catalog and model.name not in names:
+                            names.append(model.name)
                         body = OpenAIGate.format_model_catalog(
-                            openai_catalog_names(catalog), openai_created_unix()
+                            names, openai_created_unix()
                         )
+                        status = 200
                     elif head.method == "POST" and (head.path == "/v1/chat/completions" or head.path == "/v1/completions"):
                         status = 400
                         var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
@@ -376,6 +436,8 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                             var request_tokens = resolve_request_token_limit(request.max_tokens, token_limit)
                             session.reset()
                             session.configure_sampling(request.sampling)
+                            session.configure_output(request.output_mode)
+                            session.configure_tool(request.tool_name, request.tool_description)
                             session.configure_control(timeout_ms, interrupt_fd)
                             status = 422
                             generation_started = True
@@ -388,6 +450,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                             print("[request=" + String(sequence) + " phase=generation]")
                             _ = external_call["fflush", Int32](Int(0))
                             var answer = String("")
+                            var tool_block_complete = False
                             status = 500
                             var created = openai_created_unix()
                             var request_id = "cmpl-aesir-" + String(sequence)
@@ -400,12 +463,19 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                                         request_id, created, model.name), io_timeout_ms, interrupt_fd)
                             while session.status().generating:
                                 var chunk = session.next_chunk()
-                                admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
+                                _ = admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
                                 answer += chunk
                                 if answer.byte_length() > 1048576:
                                     _ = session.cancel()
                                     status = 413
                                     raise Error("Native response exceeded 1 MiB")
+                                if request.tool_name != "" and "<tool_call|>" in answer:
+                                    if not answer.endswith("<tool_call|>"):
+                                        _ = session.cancel()
+                                        raise Error("Gemma tool-call terminator has trailing output")
+                                    answer += session.cancel()
+                                    tool_block_complete = True
+                                    break
                                 if request.stream and chunk.byte_length() > 0:
                                     send_local(client.fd,
                                         OpenAIGate.format_chat_chunk(request_id, created, model.name, chunk)
@@ -415,29 +485,51 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                             var state = session.status()
                             if state.finish_reason == "timeout":
                                 raise Error("OpenAI generation deadline exceeded")
-                            var finish = ollama_done_reason(state.finish_reason)
-                            if request.stream:
-                                send_local(client.fd,
-                                    OpenAIGate.format_chat_chunk(request_id, created, model.name, "", finish)
-                                    if head.path == "/v1/chat/completions"
-                                    else OpenAIGate.format_completion_chunk(request_id, created, model.name, "", finish),
-                                    io_timeout_ms, interrupt_fd)
-                                send_local(client.fd, "data: [DONE]\n\n", io_timeout_ms, interrupt_fd)
-                            elif head.path == "/v1/chat/completions":
-                                body = OpenAIGate.format_chat_completion(
-                                    request_id, created, model.name, answer, finish,
-                                    state.prompt_tokens, state.generated_tokens,
-                                )
+                            if request.output_mode == "json_boolean" and (
+                                    state.finish_reason != "eos" or
+                                    (answer != "true" and answer != "false")):
+                                raise Error("Structured output ended without a complete JSON boolean")
+                            if request.tool_name != "" and (
+                                    "<|tool_call>" in answer or "<tool_call|>" in answer):
+                                if not tool_block_complete:
+                                    raise Error("Gemma tool-call block is incomplete")
+                                var tool_call = parse_gemma_zero_arg_call(answer, request.tool_name)
+                                body = OpenAIGate.format_chat_tool_completion(
+                                    request_id, created, model.name,
+                                    "call-aesir-" + String(created) + "-" + String(sequence) + "-0",
+                                    tool_call.name, tool_call.arguments_json,
+                                    state.prompt_tokens, state.generated_tokens)
                             else:
-                                body = OpenAIGate.format_completion(
-                                    request_id, created, model.name, answer, finish,
-                                    state.prompt_tokens, state.generated_tokens,
-                                )
+                                var finish = ollama_done_reason(state.finish_reason)
+                                if request.stream:
+                                    send_local(client.fd,
+                                        OpenAIGate.format_chat_chunk(request_id, created, model.name, "", finish)
+                                        if head.path == "/v1/chat/completions"
+                                        else OpenAIGate.format_completion_chunk(request_id, created, model.name, "", finish),
+                                        io_timeout_ms, interrupt_fd)
+                                    send_local(client.fd, "data: [DONE]\n\n", io_timeout_ms, interrupt_fd)
+                                elif head.path == "/v1/chat/completions":
+                                    body = OpenAIGate.format_chat_completion(
+                                        request_id, created, model.name, answer, finish,
+                                        state.prompt_tokens, state.generated_tokens,
+                                    )
+                                else:
+                                    body = OpenAIGate.format_completion(
+                                        request_id, created, model.name, answer, finish,
+                                        state.prompt_tokens, state.generated_tokens,
+                                    )
                             status = 200
                     elif not ollama and head.method == "GET" and head.path == "/health":
                         body = "{\"status\":\"" + ("ready" if session.status().healthy else "failed") + "\",\"backend\":\"cuda\",\"cpu_offload\":0,\"profile\":\"" + profile + "\",\"context\":" + String(context)
                         body += ",\"model\":\"" + json_escape_string(model.name) + "\",\"model_digest\":\"" + json_escape_string(model.digest) + "\",\"max_tokens\":" + String(token_limit)
                         body += ",\"generation_timeout_ms\":" + String(timeout_ms) + ",\"capabilities\":{\"text_generation\":true,\"embeddings\":false,\"exact_prefix_reuse\":" + ("true" if prefix_cache else "false") + "},\"prefill_batch\":" + String(prefill_batch) + ",\"queue_limit\":" + String(queue_limit) + "}"
+                    elif not ollama and head.method == "GET" and head.path == "/health/live":
+                        body = service_liveness()
+                    elif not ollama and head.method == "GET" and head.path == "/health/ready":
+                        var ready = session.status().healthy
+                        body = model_readiness(ready, model.name, model.digest, profile, context)
+                        status = 200 if ready else 503
+                        preserve_status_body = True
                     elif not ollama and head.method == "POST" and head.path == "/v1/generate":
                         status = 400
                         var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
@@ -449,7 +541,9 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                         session.configure_control(request.timeout_ms, interrupt_fd)
                         status = 422
                         generation_started = True
+                        var prefill_started_ms = monotonic_milliseconds()
                         session.begin_turn(request.prompt, request.system, request.max_tokens)
+                        var prefill_elapsed_ms = monotonic_milliseconds() - prefill_started_ms
                         print("[request=" + String(sequence) + " phase=generation]")
                         _ = external_call["fflush", Int32](Int(0))
                         var answer = String("")
@@ -458,9 +552,10 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                             response_started = True
                             stream_kind = "native"
                             send_native_stream_head(client.fd, io_timeout_ms, interrupt_fd)
+                        var decode_started_ms = monotonic_milliseconds()
                         while session.status().generating:
                             var chunk = session.next_chunk()
-                            admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
+                            _ = admit_pending(listener.fd, pending, queue_limit, queue_timeout_ms, io_timeout_ms, interrupt_fd, ollama)
                             answer += chunk
                             if answer.byte_length() > 1048576:
                                 _ = session.cancel()
@@ -468,11 +563,12 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                                 raise Error("Native response exceeded 1 MiB")
                             if request.stream and chunk.byte_length() > 0:
                                 send_local(client.fd, "{\"text\":\"" + json_escape_string(chunk) + "\",\"done\":false}\n", io_timeout_ms, interrupt_fd)
+                        var decode_elapsed_ms = monotonic_milliseconds() - decode_started_ms
                         var state = session.status()
                         if request.stream:
-                            send_local(client.fd, "{\"text\":\"\",\"done\":true,\"finish_reason\":\"" + state.finish_reason + "\",\"prompt_tokens\":" + String(state.prompt_tokens) + ",\"generated_tokens\":" + String(state.generated_tokens) + ",\"context_used\":" + String(state.position) + ",\"backend\":\"cuda\",\"cpu_offload\":0}\n", io_timeout_ms, interrupt_fd)
+                            send_local(client.fd, "{\"text\":\"\",\"done\":true,\"finish_reason\":\"" + state.finish_reason + "\",\"prompt_tokens\":" + String(state.prompt_tokens) + ",\"generated_tokens\":" + String(state.generated_tokens) + ",\"context_used\":" + String(state.position) + ",\"backend\":\"cuda\",\"cpu_offload\":0,\"model\":\"" + json_escape_string(model.name) + "\",\"model_digest\":\"" + json_escape_string(model.digest) + "\",\"timings_ms\":{\"prefill\":" + String(prefill_elapsed_ms) + ",\"decode\":" + String(decode_elapsed_ms) + "}}\n", io_timeout_ms, interrupt_fd)
                         else:
-                            body = "{\"text\":\"" + json_escape_string(answer) + "\",\"finish_reason\":\"" + state.finish_reason + "\",\"prompt_tokens\":" + String(state.prompt_tokens) + ",\"generated_tokens\":" + String(state.generated_tokens) + ",\"context_used\":" + String(state.position) + ",\"backend\":\"cuda\",\"cpu_offload\":0,\"model\":\"" + json_escape_string(model.name) + "\",\"model_digest\":\"" + json_escape_string(model.digest) + "\"}"
+                            body = "{\"text\":\"" + json_escape_string(answer) + "\",\"finish_reason\":\"" + state.finish_reason + "\",\"prompt_tokens\":" + String(state.prompt_tokens) + ",\"generated_tokens\":" + String(state.generated_tokens) + ",\"context_used\":" + String(state.position) + ",\"backend\":\"cuda\",\"cpu_offload\":0,\"model\":\"" + json_escape_string(model.name) + "\",\"model_digest\":\"" + json_escape_string(model.digest) + "\",\"timings_ms\":{\"prefill\":" + String(prefill_elapsed_ms) + ",\"decode\":" + String(decode_elapsed_ms) + "}}"
                         status = 200
                     else:
                         status = 404
@@ -503,7 +599,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
                         pass
             if not response_started:
                 try:
-                    send_local(client.fd, local_response(status, body, ollama, content_type), io_timeout_ms, interrupt_fd)
+                    send_local(client.fd, local_response(status, body, ollama, content_type, preserve_status_body), io_timeout_ms, interrupt_fd)
                 except:
                     # Disconnects/slow readers cannot poison a healthy session.
                     print("[request=" + String(sequence) + " response=not_delivered]")
@@ -530,6 +626,7 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
             raise
     print("Native inference service stopped")
     _ = listener
+    _ = owner
 
 
 def dispatch_native_serve(args: List[String]) raises:
@@ -586,7 +683,12 @@ def dispatch_native_serve(args: List[String]) raises:
         elif flag == "--profile":
             profile = value
         elif flag == "--port":
-            port = bounded_decimal(value)
+            try:
+                port = bounded_decimal(value)
+            except:
+                raise Error("Invalid --port value '" + value + "': expected an unsigned decimal integer")
+            if port < 1 or port > 65535:
+                raise Error("Invalid --port value: port must be within the valid range 1..65535")
         elif flag == "--context":
             context = bounded_decimal(value)
         elif flag == "--device":
@@ -643,6 +745,7 @@ def dispatch_native_serve(args: List[String]) raises:
     if show_settings:
         print(native_settings_json(effective))
         return
+    var blob_lease = lease_resolved_model(resolved, model_store)
     sampling = effective.sampling
     context = effective.context
     token_limit = effective.max_tokens
@@ -668,15 +771,11 @@ def dispatch_native_serve(args: List[String]) raises:
     var parameter_size = ("3B" if plan.variant == "llama3-3B" else "8B") if plan.profile == "llama3" else ("0.6B" if plan.profile == "qwen3" else ("2B" if plan.variant == "gemma4-E2B" else "4B"))
     var quantization = "Q4_K_M" if ("Q4_K_M" in model_path or "Q4_K_M" in modelfile) else "unknown"
     var model_info = OllamaModelInfo(model_name, digest, model_size, quantization, modified_at, modelfile, family, parameter_size)
-    var catalog = List[OllamaModelInfo]()
-    if ollama:
-        catalog = ollama_catalog_models(model_store, model_info)
-    else:
-        catalog.append(model_info)
     if plan.profile == "llama3" or plan.profile == "qwen3":
         var session = Llama3CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, prefill_batch)
-        serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, catalog, llama3_memory_plan(Int(model_size), plan.context_length, session.profile, session.prefill_batch).device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, session.prefill_batch)
+        serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, llama3_memory_plan(Int(model_size), plan.context_length, session.profile, session.prefill_batch).device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, session.prefill_batch)
     else:
         var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache)
-        serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
+        serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
     _ = interrupts
+    _ = blob_lease
