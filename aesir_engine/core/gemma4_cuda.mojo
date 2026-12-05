@@ -321,7 +321,11 @@ struct Gemma4CUDASession(ControlledTextSession):
         var total = 0
         for name in self.model.tensors.keys():
             var t = self.model.tensors[name]
-            if t.kind == 14 and t.columns % 256 == 0:
+            # Only blk.* tensors can reach matvec_decode; the Q6_K
+            # embedding tensors (token_embd, per_layer_token_embd)
+            # are lookups / FP lm_head and would waste ~672 MB of
+            # coefficient buffers the routing can never select.
+            if t.kind == 14 and t.columns % 256 == 0 and name.startswith("blk."):
                 var n = t.rows * (t.columns // 256) * 16
                 var buf = self.context.enqueue_create_buffer[DType.float32](n)
                 self.context.enqueue_function[lut_build_q6k_coef_kernel](self.w(), LutFloats(unsafe_from_address=Int(buf.unsafe_ptr())), Int64(t.offset), Int64(t.columns), Int64(t.rows), grid_dim=(t.rows * (t.columns // 256) + 127) // 128, block_dim=128)
