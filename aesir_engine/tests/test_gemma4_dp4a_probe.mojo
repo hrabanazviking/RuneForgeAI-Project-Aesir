@@ -39,9 +39,9 @@ def top2(staging: HostBuffer[DType.float32], base: Int, mut top1: Int, mut top1v
 
 def main() raises:
     var args = argv()
-    if len(args) != 5 and len(args) != 6:
-        raise Error("usage: probe MODEL probe|long PROMPTFILE SYSTEMFILE [SPEC]")
-    var spec = String("on") if len(args) != 6 else args[5]
+    if len(args) != 5 and len(args) != 6 and len(args) != 7:
+        raise Error("usage: probe MODEL probe|long PROMPTFILE SYSTEMFILE [SPEC] [STEPS]")
+    var spec = String("on") if len(args) == 5 else args[5]
     var mode = args[2]
     var prompt = read_file(args[3])
     var system = read_file(args[4])
@@ -139,7 +139,7 @@ def main() raises:
                 var p95 = kls[(95 * len(kls)) // 100]
                 print("PROBE positions", positions, "agree", agree, "rank_le2", rank_le2, "rank_le5", rank_le5, "kl_mean", kl_sum / Float64(positions), "kl_p95", p95, "max_delta", max_delta, "flips", flips, "unexplained_flips", unexplained)
     elif mode == "long":
-        var steps = 512
+        var steps = 512 if len(args) != 7 else Int(atol(args[6]))
         var fp_tokens = List[Int]()
         var fp_gaps = List[Float32]()
         for path in range(2):
