@@ -12,9 +12,11 @@ from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.dp4a_config import Dp4aConfig
 from core.mmvq_config import MmvqConfig
+from core.lut_config import LutConfig
+from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
 from core.mmvq_projection import quantize_q8_1_kernel, mmvq_block_matvec_kernel
 from core.dp4a_projection import quantize_q8_kernel, dp4a_block_matvec_kernel, rotate_activation_kernel, dequant_fp_kernel, rotate_quantize_w_kernel, dp4a_rot_matvec_kernel
-from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
+from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession, monotonic_milliseconds
 from core.grammar import BooleanJSONGrammar
 from core.tool_use import validate_gemma_zero_arg_tool
 from core.prompt_prefix import reusable_prompt_prefix
@@ -84,6 +86,10 @@ struct Gemma4CUDASession(ControlledTextSession):
     var span_active: Bool
     var dp4a: Dp4aConfig
     var mmvq: MmvqConfig
+    var lut: LutConfig
+    var lut_coef_bufs: List[DeviceBuffer[DType.float32]]
+    var lut_coef_names: List[String]
+    var lut_fallbacks: List[String]
     var mmvq_bytes: DeviceBuffer[DType.uint8]
     var mmvq_fallbacks: List[String]
     var q8_bytes: DeviceBuffer[DType.uint8]
@@ -105,12 +111,18 @@ struct Gemma4CUDASession(ControlledTextSession):
                  sampling: NativeSamplingConfig = NativeSamplingConfig(),
                  prefix_cache: Bool = True, prefill_batch: Int = 0,
                  dp4a: Dp4aConfig = Dp4aConfig(),
-                 mmvq: MmvqConfig = MmvqConfig()) raises:
+                 mmvq: MmvqConfig = MmvqConfig(),
+                 lut: LutConfig = LutConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
         mmvq.validate()
         self.mmvq = mmvq
+        lut.validate()
+        self.lut = lut
+        self.lut_coef_bufs = List[DeviceBuffer[DType.float32]]()
+        self.lut_coef_names = List[String]()
+        self.lut_fallbacks = List[String]()
         self.mmvq_fallbacks = List[String]()
         self.q8_src = -1
         self.q8_columns = -1
@@ -192,7 +204,9 @@ struct Gemma4CUDASession(ControlledTextSession):
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description())
+        if self.lut.enabled:
+            self.build_lut_coef()
 
     def w(self) -> Bytes:
         return Bytes(unsafe_from_address=Int(self.weights.unsafe_ptr()))
@@ -298,9 +312,62 @@ struct Gemma4CUDASession(ControlledTextSession):
             self.context.enqueue_function[mmvq_block_matvec_kernel[14]](self.w(), self.a(), qb, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
         return True
 
+    def build_lut_coef(mut self) raises:
+        # L-1 load-time repack (Q6_K only): per-tensor heap coefficient
+        # buffers A = d * scale (the FP kernel's own first product),
+        # built once at session construction when the LUT flag is on.
+        # Q4_K needs no repack (its LUT is materialised in-warp).
+        var t0 = monotonic_milliseconds()
+        var total = 0
+        for name in self.model.tensors.keys():
+            var t = self.model.tensors[name]
+            if t.kind == 14 and t.columns % 256 == 0:
+                var n = t.rows * (t.columns // 256) * 16
+                var buf = self.context.enqueue_create_buffer[DType.float32](n)
+                self.context.enqueue_function[lut_build_q6k_coef_kernel](self.w(), LutFloats(unsafe_from_address=Int(buf.unsafe_ptr())), Int64(t.offset), Int64(t.columns), Int64(t.rows), grid_dim=(t.rows * (t.columns // 256) + 127) // 128, block_dim=128)
+                self.lut_coef_names.append(name)
+                self.lut_coef_bufs.append(buf^)
+                total += n
+        self.context.synchronize()
+        print("[lut] built Q6_K coefficients for " + String(len(self.lut_coef_names)) + " tensors; coef_floats=" + String(total) + " coef_bytes=" + String(total * 4) + "; build_ms=" + String(monotonic_milliseconds() - t0))
+
+    def matvec_lut(mut self, name: String, src: Int, dst: Int, cls: Int, layer: Int) raises -> Bool:
+        # L-1 LUT routing: returns True when a LUT kernel ran.
+        # Q4_K (kind 12) -> warp-shuffle LUT kernel; Q6_K (kind 14) ->
+        # coefficient kernel (needs the load-time repack above).
+        # Anything not admitted returns False and the caller falls
+        # through; a wanted-but-not-admitted tensor is logged once.
+        var t = self.model.tensors[name]
+        var wanted = self.lut.class_enabled(cls) and not self.lut.layer_exempt(layer)
+        var admitted = wanted and (t.kind == 12 or t.kind == 14) and t.columns % 256 == 0
+        var coef_idx = -1
+        if admitted and t.kind == 14:
+            for i in range(len(self.lut_coef_names)):
+                if self.lut_coef_names[i] == name:
+                    coef_idx = i
+            admitted = coef_idx >= 0
+        if not admitted:
+            if wanted:
+                var seen = False
+                for n in self.lut_fallbacks:
+                    if n == name:
+                        seen = True
+                if not seen:
+                    self.lut_fallbacks.append(name)
+                    print("[lut] FP fallback (not admitted): " + name + " kind=" + String(t.kind) + " columns=" + String(t.columns))
+            return False
+        var grid = (t.rows * 32 + 127) // 128
+        if t.kind == 12:
+            self.context.enqueue_function[lut_block_matvec_kernel](self.w(), self.a(), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        else:
+            self.context.enqueue_function[lut_q6k_block_matvec_kernel](self.w(), self.a(), LutFloats(unsafe_from_address=Int(self.lut_coef_bufs[coef_idx].unsafe_ptr())), Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        return True
+
     def matvec_decode(mut self, name: String, src: Int, dst: Int, cls: Int, layer: Int) raises:
-        # Decode routing precedence: MMVQ (M-1) -> dp4a (classes 0..2
-        # only; dp4a never covered q/k/v) -> FP matvec.
+        # Decode routing precedence: LUT (L-1) -> MMVQ (M-1) -> dp4a
+        # (classes 0..2 only; dp4a never covered q/k/v) -> FP matvec.
+        if self.matvec_lut(name, src, dst, cls, layer):
+            return
         if self.matvec_mmvq(name, src, dst, cls, layer):
             return
         if cls <= 2:

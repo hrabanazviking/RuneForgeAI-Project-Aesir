@@ -29,6 +29,7 @@ from core.cuda_gate import CUDAGate
 from core.sampling_config import NativeSamplingConfig
 from core.dp4a_config import Dp4aConfig, dp4a_config_from_spec
 from core.mmvq_config import MmvqConfig, mmvq_config_from_spec
+from core.lut_config import LutConfig, lut_config_from_spec
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession, monotonic_milliseconds
 
 
