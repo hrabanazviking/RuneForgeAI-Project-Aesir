@@ -45,14 +45,14 @@ def _gemv_worker(ctx_addr: Int64, start: Int64, end: Int64):
         output.unsafe_store(j, acc)
 
 
-def _run(ctx: Int64, n: Int, work: Int64, reps: Int, out: Pointer[Float32, MutUntrackedOrigin]) raises -> Int:
+def _run(ctx: Int64, n: Int, work: Int64, reps: Int, outbuf: Pointer[Float32, MutUntrackedOrigin]) raises -> Int:
     var started = monotonic_milliseconds()
     for _ in range(reps):
         _ = par_for[_gemv_worker](ctx, n, work)
     var elapsed = monotonic_milliseconds() - started
     var sink = Float32(0)
     for j in range(n):
-        sink += out.unsafe_load(j)
+        sink += outbuf.unsafe_load(j)
     if sink == Float32(12345.678):
         print("unreachable")
     return elapsed
