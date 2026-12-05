@@ -11,12 +11,14 @@ from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
+from core.grammar import BooleanJSONGrammar
+from core.tool_use import validate_gemma_zero_arg_tool
 from core.prompt_prefix import reusable_prompt_prefix
 from core.gemma4_kernels import (
     Bytes, Floats, embedding_kernel, matvec_kernel, norm_kernel,
     element_kernel, rope_kernel, cache_kernel, scores_kernel,
     softmax_kernel, attention_kernel, argmax_kernel,
-    attention_split_kernel, attention_merge_kernel,
+    attention_split_kernel, attention_merge_kernel, span_copy_kernel,
 )
 
 # Disjoint regions within the session's device-only activation arena.
@@ -33,6 +35,7 @@ comptime PLE = 42496
 comptime PLE_TEMP = 53248
 comptime LOGITS = 64000
 comptime SCORES = LOGITS + 262144
+comptime SPAN_CAPACITY_ROWS = 64
 
 
 struct Gemma4CUDASession(ControlledTextSession):
@@ -68,6 +71,13 @@ struct Gemma4CUDASession(ControlledTextSession):
     var partials_offset: Int
     var control: GenerationControl
     var reset_required: Bool
+    var boolean_grammar: BooleanJSONGrammar
+    var tool_name: String
+    var tool_description: String
+    var span_buffer: DeviceBuffer[DType.float32]
+    var span_start: Int
+    var span_count: Int
+    var span_active: Bool
 
     def __init__(out self, path: String, context_length: Int = 0,
                  device_index: Int = 0, reserve_bytes: Int = 268435456,
@@ -100,6 +110,9 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.healthy = True
         self.generating = False
         self.reset_required = False
+        self.boolean_grammar = BooleanJSONGrammar()
+        self.tool_name = ""
+        self.tool_description = ""
         self.control = GenerationControl()
         self.generated_tokens = 0
         self.prompt_tokens = 0
@@ -129,6 +142,10 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
         self.host_output = self.context.enqueue_create_host_buffer[DType.int32](1)
         self.sampler = NativeCUDASampler(self.context, self.profile.vocabulary_size, sampling)
+        self.span_buffer = self.context.enqueue_create_buffer[DType.float32](SPAN_CAPACITY_ROWS * self.profile.hidden_size)
+        self.span_start = -1
+        self.span_count = 0
+        self.span_active = False
         # One initial upload. No layer weights or KV are staged through the CPU
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
@@ -326,6 +343,59 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.position += batch
         self.healthy = True
 
+    def _check_span(mut self, start: Int, count: Int) raises:
+        if self.generating:
+            raise Error("Cannot arm an image span during generation")
+        if self.span_active:
+            raise Error("An image span is already armed; clear it first")
+        if count < 1 or count > SPAN_CAPACITY_ROWS:
+            raise Error("Image span row count out of range")
+        if start < self.position or start + count > self.context_length:
+            raise Error("Image span lies outside the session's remaining context")
+
+    def set_image_span(mut self, start: Int, rows: List[Float32]) raises:
+        # Arm encoder soft-token rows: forward() writes row
+        # (position - start) over the token embedding at each sequence
+        # position in [start, start + count). Fail-closed; the caller
+        # verifies the row count against the encoder before arming.
+        var width = self.profile.hidden_size
+        if len(rows) == 0 or len(rows) % width != 0:
+            raise Error("Image span rows do not match the model hidden size")
+        self._check_span(start, len(rows) // width)
+        var capacity = SPAN_CAPACITY_ROWS * width
+        var staging = self.context.enqueue_create_host_buffer[DType.float32](capacity)
+        for i in range(capacity):
+            staging[i] = Float32(0)
+        for i in range(len(rows)):
+            staging[i] = rows[i]
+        self.context.enqueue_copy(self.span_buffer, staging)
+        self.context.synchronize()
+        self.span_start = start
+        self.span_count = len(rows) // width
+        self.span_active = True
+
+    def set_control_span(mut self, start: Int, count: Int, token: Int) raises:
+        # Gate-A control: fill the span with the token's OWN embedding
+        # rows, produced device-side by embedding_kernel itself, so a
+        # span run must reproduce the plain run bit-exactly.
+        var width = self.profile.hidden_size
+        var t = self.model.tensors["token_embd.weight"]
+        if Int(t.columns) != width:
+            raise Error("Control span: token embedding width mismatch")
+        self._check_span(start, count)
+        var span = Floats(unsafe_from_address=Int(self.span_buffer.unsafe_ptr()))
+        for k in range(count):
+            self.context.enqueue_function[embedding_kernel](self.w(), span, Int64(t.offset), Int64(t.kind), Int64(t.columns), Int64(token), Int64(k * width), sqrt(Float32(width)), grid_dim=(width + 127) // 128, block_dim=128)
+        self.context.synchronize()
+        self.span_start = start
+        self.span_count = count
+        self.span_active = True
+
+    def clear_image_span(mut self):
+        self.span_active = False
+        self.span_start = -1
+        self.span_count = 0
+
     def forward(mut self, token: Int, need_logits: Bool = True) raises -> Int:
         if not self.healthy:
             raise Error("CUDA session cannot be reused after an execution failure")
@@ -335,6 +405,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.healthy = False
         self.sampler.record(token)
         self.embed("token_embd.weight", token, X, sqrt(Float32(self.profile.hidden_size)))
+        if self.span_active and self.position >= self.span_start and self.position < self.span_start + self.span_count:
+            self.context.enqueue_function[span_copy_kernel](self.a(), Floats(unsafe_from_address=Int(self.span_buffer.unsafe_ptr())), Int64(self.position - self.span_start), Int64(self.profile.hidden_size), Int64(X), grid_dim=(self.profile.hidden_size + 127) // 128, block_dim=128)
         self.embed("per_layer_token_embd.weight", token, PLE, 16)
         self.matvec("per_layer_model_proj.weight", X, PLE_TEMP)
         self.norm("per_layer_proj_norm.weight", PLE_TEMP, PLE_TEMP, self.profile.per_layer_input_size, self.profile.layer_count, 1.0 / sqrt(Float32(self.profile.hidden_size)))
@@ -399,7 +471,12 @@ struct Gemma4CUDASession(ControlledTextSession):
             self.norm("output_norm.weight", X, N, self.profile.hidden_size)
             self.matvec("token_embd.weight", N, self.logits_offset)
             self.element(4, self.logits_offset, 0, self.logits_offset, self.profile.vocabulary_size, 30)
-            self.sampler.select(self.a(), self.logits_offset, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), self.profile.vocabulary_size, -1, -1)
+            if self.boolean_grammar.active:
+                self.sampler.select_boolean_json(self.a(), self.logits_offset,
+                    self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                    self.boolean_grammar.next_ids())
+            else:
+                self.sampler.select(self.a(), self.logits_offset, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), self.profile.vocabulary_size, -1, -1)
             self.context.enqueue_copy(self.host_output, self.output)
             self.context.synchronize()
             result = Int(self.host_output[0])
@@ -412,6 +489,16 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.healthy = True
         return result
 
+    # Long-prompt watching (Janas road J-059) -- host contract:
+    # this loop is a prompt read at width 1. The progress
+    # account lives in core/prompt_progress.mojo: the host
+    # builds the plan from prompt_tokens (set before the loop
+    # below) at width 1, and takes progress_record() per
+    # completed token boundary; the 10% step throttle caps the
+    # read at 10 records. This session consumes NO progress
+    # plan yet and emits nothing while it reads -- the sink it
+    # would report to is a named missing piece (docs/janas/
+    # J059_LONG_PROMPT_WATCHING.md section 3), not faked here.
     def begin_turn(mut self, prompt: String, system: String, max_tokens: Int) raises:
         """Admit and prefill a turn without truncating existing conversation KV."""
         if self.reset_required:
@@ -422,10 +509,15 @@ struct Gemma4CUDASession(ControlledTextSession):
             raise Error("Chat prompt must contain 1..65536 UTF-8 bytes")
         if max_tokens < 1:
             raise Error("Chat completion limit must be positive")
+        if self.boolean_grammar.active and max_tokens < self.boolean_grammar.maximum_tokens():
+            raise Error("Boolean JSON needs enough completion tokens for either literal")
         var tokens = List[Int]()
         if self.position == 0:
             tokens.append(self.tokenizer.vocabulary.bos_token_id)
-            if system != "":
+            if self.tool_name != "":
+                self.tokenizer.append_zero_arg_tool_system(tokens, system,
+                    self.tool_name, self.tool_description)
+            elif system != "":
                 self.tokenizer.append_message(tokens, "system", system)
         else:
             self.tokenizer.append_text(tokens, "\n")
@@ -511,6 +603,10 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.finish_reason = "reset"
         self.committed_tokens.clear()
         self.reset_required = False
+        self.boolean_grammar.clear()
+        self.clear_image_span()
+        self.tool_name = ""
+        self.tool_description = ""
         self.control.deadline_ms = 0
         self.decoder = RuneStreamDecoder()
         self.healthy = True
@@ -554,25 +650,46 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.sampler.configure(sampling)
 
     def configure_output(mut self, output_mode: String) raises:
-        # U1 conformance shim (named row U1-CONFORM-1): main's
-        # ControlledTextSession trait gained configure_output; main's full
-        # boolean-grammar implementation lives in the deferred gemma4_cuda
-        # conflict and is U5's work. Fail closed on any non-empty mode
-        # rather than silently ignoring it.
         if not self.healthy or self.generating:
             raise Error("Cannot configure output on a busy or failed CUDA session")
-        if output_mode != "":
+        self.boolean_grammar.clear()
+        if output_mode == "":
+            return
+        if output_mode != "json_boolean":
             raise Error("Unsupported structured output mode")
+        var true_tokens = self.tokenizer.encode("true")
+        var false_tokens = self.tokenizer.encode("false")
+        var true_decoder = RuneStreamDecoder()
+        var false_decoder = RuneStreamDecoder()
+        var true_text = String("")
+        var false_text = String("")
+        for token in true_tokens:
+            true_text += true_decoder.decode_token(self.tokenizer.vocabulary.vocab[token].replace("▁", " "))
+        for token in false_tokens:
+            false_text += false_decoder.decode_token(self.tokenizer.vocabulary.vocab[token].replace("▁", " "))
+        true_text += true_decoder.flush()
+        false_text += false_decoder.flush()
+        if true_text != "true" or false_text != "false":
+            raise Error("Tokenizer cannot render exact JSON boolean literals")
+        if self.sampler.config.temperature != 0 or self.sampler.config.repetition_penalty != 1:
+            raise Error("Boolean JSON requires unpenalized greedy sampling")
+        self.boolean_grammar.configure(true_tokens, false_tokens)
 
     def configure_tool(mut self, name: String, description: String) raises:
-        # U1 conformance shim (named row U1-CONFORM-1, cont.): main's trait
-        # also gained configure_tool; main's Gemma tool-template
-        # implementation is part of the deferred gemma4_cuda conflict (U5).
-        # Fail closed on any tool request rather than silently ignoring it.
-        if not self.healthy or self.generating:
-            raise Error("Cannot configure a tool on a busy or failed CUDA session")
-        if name != "" or description != "":
-            raise Error("Tool configuration is not available on the unified tree until U5")
+        if not self.healthy or self.generating or self.position != 0:
+            raise Error("Tool configuration requires an empty healthy Gemma session")
+        self.tool_name = ""
+        self.tool_description = ""
+        if name == "" and description == "":
+            return
+        validate_gemma_zero_arg_tool(name, description)
+        _ = self.tokenizer.control("<|tool>")
+        _ = self.tokenizer.control("<tool|>")
+        _ = self.tokenizer.control('<|"|>')
+        _ = self.tokenizer.control("<|tool_call>")
+        _ = self.tokenizer.control("<tool_call|>")
+        self.tool_name = name
+        self.tool_description = description
 
     def configure_control(mut self, timeout_ms: Int = 0, cancel_fd: Int = -1) raises:
         if not self.healthy or self.generating:
@@ -617,6 +734,15 @@ struct Gemma4CUDASession(ControlledTextSession):
         var spelling = self.tokenizer.vocabulary.vocab[token].replace("▁", " ")
         var chunk = self.decoder.decode_token(spelling)
         self.generated_tokens += 1
+        if self.boolean_grammar.active:
+            var complete = self.boolean_grammar.advance(token)
+            self.pending_token = self.forward(token, not complete)
+            if complete:
+                _ = self.forward(self.tokenizer.vocabulary.eos_token_id, False)
+                self.finish_reason = "eos"
+                self.generating = False
+                chunk += self.decoder.flush()
+            return chunk
         self.pending_token = self.forward(token, self.generated_tokens < self.max_new_tokens)
         if self.generated_tokens == self.max_new_tokens:
             _ = self.forward(self.tokenizer.vocabulary.eos_token_id, False)
