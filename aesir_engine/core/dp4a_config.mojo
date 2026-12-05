@@ -37,8 +37,11 @@ struct Dp4aConfig(Copyable, ImplicitlyCopyable):
         if self.exempt_lo >= 0 and self.exempt_hi < self.exempt_lo:
             raise Error("dp4a layer exemption range is inverted")
 
-    def class_enabled(self, cls: Int) -> Bool:
-        # cls: 0 = ffn gate/up, 1 = ffn down, 2 = attn output.
+    def class_enabled(self, cls: Int) raises -> Bool:
+        # cls: 0 = ffn gate/up, 1 = ffn down, 2 = attn output. Explicit range
+        # check (hardening minor): cls outside 0..2 raises, never aliases.
+        if cls < 0 or cls > 2:
+            raise Error("dp4a class outside admitted range 0..2")
         var override = self.ffn if cls == 0 else (self.down if cls == 1 else self.attn_out)
         if override == 0:
             return False
