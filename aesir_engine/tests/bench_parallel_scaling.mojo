@@ -12,18 +12,18 @@ the repository root.
 """
 from std.ffi import external_call
 from std.memory import alloc
-from std.collections import InlineArray
+
 from core.parallel import par_cpu_count, par_for, par_refresh_config, par_thread_count
 from core.generation_control import monotonic_milliseconds
 
 
 def _set_env(name: String, value: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         if i < 31:
             name_buf[i] = Int8(name_bytes[i])
-    var value_buf = InlineArray[Int8, 32](fill=0)
+    var value_buf = Array[Int8, 32](fill=0)
     var value_bytes = value.as_bytes()
     for i in range(len(value_bytes)):
         if i < 31:

@@ -5,7 +5,7 @@
 # a physical NVIDIA GPU and a compatible ptxas installation.
 
 from max.gpu.host import DeviceContext, HostBuffer
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.memory import Pointer
 from std.sys import argv
 

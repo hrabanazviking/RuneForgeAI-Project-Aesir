@@ -5,10 +5,10 @@ owns one output row. Lane/group accumulation follows the scalar reference, with
 the same final warp reduction and no additional device workspace.
 """
 from std.memory import Pointer, bitcast
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from core.packed_quantization import Bytes, packed_block_group
-from std.collections import InlineArray
+
 
 comptime ProjectionFloats = Pointer[Float32, MutUntrackedOrigin]
 
@@ -61,7 +61,7 @@ def four_matvec_kernel[kind: Int, nt: Int = 4](
                 a.unsafe_store(Int(dst_arg) + token * Int(stride_arg) + row, bitcast[DType.float32](UInt32(0x7fc00000)))
         return
     if row < Int(rows_arg):
-        var totals = InlineArray[Float32, nt](fill=0)
+        var totals = Array[Float32, nt](fill=0)
         var first = Int(base_arg) + row * (columns // 256) * block_bytes
         for block in range(columns // 256):
             var p = first + block * block_bytes
@@ -103,7 +103,7 @@ def batch_head_kernel[kind: Int, nt: Int = 8](
                 dstp.unsafe_store(Int(dst_arg) + token * Int(dst_stride_arg) + row, bitcast[DType.float32](UInt32(0x7fc00000)))
         return
     if row < Int(rows_arg):
-        var totals = InlineArray[Float32, nt](fill=0)
+        var totals = Array[Float32, nt](fill=0)
         var first = Int(base_arg) + row * (columns // 256) * block_bytes
         for block in range(columns // 256):
             var p = first + block * block_bytes

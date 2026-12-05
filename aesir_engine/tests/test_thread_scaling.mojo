@@ -41,12 +41,12 @@ def _eq(got: Int, want: Int, what: String) raises:
 def _set_env_raw(name: String, value: String):
     # setenv(3) through FFI with NO par_refresh_config -- the point
     # of the stale-cache case is that this alone changes nothing.
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         if i < 31:
             name_buf[i] = Int8(name_bytes[i])
-    var value_buf = InlineArray[Int8, 32](fill=0)
+    var value_buf = Array[Int8, 32](fill=0)
     var value_bytes = value.as_bytes()
     for i in range(len(value_bytes)):
         if i < 31:

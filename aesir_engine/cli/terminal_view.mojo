@@ -1,6 +1,6 @@
 """Small Linux terminal presentation observations shared by CLI views."""
 
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from cli.unicode_clusters import (
     _emoji_base, _joined_emoji_end, _regional_indicator,
@@ -100,7 +100,7 @@ def terminal_preview_atom(text: String, index: Int) raises -> PreviewAtom:
 
 def terminal_columns() -> Int:
     """Re-read PTY width; redirected output gets an 80-column layout."""
-    var window = InlineArray[UInt16, 4](fill=0)
+    var window = Array[UInt16, 4](fill=0)
     if external_call["ioctl", Int32](Int32(1), UInt64(21523), window.unsafe_ptr()) != 0:
         return 80
     var columns = Int(window[1])
@@ -122,7 +122,7 @@ struct TerminalEditorSize:
 
 def terminal_editor_size() raises -> TerminalEditorSize:
     """Read actual PTY dimensions; refuse viewports too small for safe redraw."""
-    var window = InlineArray[UInt16, 4](fill=0)
+    var window = Array[UInt16, 4](fill=0)
     if external_call["ioctl", Int32](Int32(1), UInt64(21523), window.unsafe_ptr()) != 0:
         raise Error("Cannot read terminal editor dimensions")
     var rows = Int(window[0])

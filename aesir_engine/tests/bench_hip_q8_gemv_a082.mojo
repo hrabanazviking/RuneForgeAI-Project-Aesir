@@ -7,7 +7,7 @@ the staged shims exactly like run_all (see its header), e.g.:
   pixi run mojo run -I . --target-accelerator gfx1151 -Xlinker
   -L$staging -Xlinker -laesir_hip ... bench_hip_q8_gemv_a082.mojo
 """
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import bitcast
 from core.amd_gate import AMDGate
@@ -16,7 +16,7 @@ from core.hip_memory import HipMemory
 
 
 def _monotonic_ns() raises -> Int:
-    var ts = InlineArray[Int64, 2](fill=0)
+    var ts = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
         raise Error("A082 bench: cannot observe monotonic clock")
     return Int(ts[0]) * 1000000000 + Int(ts[1])

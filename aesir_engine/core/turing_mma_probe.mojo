@@ -6,7 +6,7 @@ which cannot select m16n8k8. Only this probe uses the matching target with PTX6.
 no emitted-PTX patch, inline assembly, driver ABI or software fallback.
 The generated exact binary matrices exercise dynamic operands, not constants.
 """
-from std.gpu import global_idx
+from max.gpu import global_idx
 from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceContext, DeviceBuffer
 from max.gpu.host.device_context import DeviceFunction

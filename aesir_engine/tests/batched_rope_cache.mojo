@@ -1,5 +1,5 @@
 """Test-owned grid-y wrappers; original x/lane arithmetic and F16 casts stay."""
-from std.gpu import block_idx, global_idx
+from max.gpu import block_idx, global_idx
 from core.gemma4_kernels import Floats
 from core.packed_quantization import Bytes
 from core.llama3_kernels import Halves, llama_rope_transform, llama_cache_cell

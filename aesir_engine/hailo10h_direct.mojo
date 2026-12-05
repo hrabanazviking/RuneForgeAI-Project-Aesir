@@ -33,7 +33,7 @@ def _c_string(value: String) raises -> List[Int8]:
 
 
 def _buffer_string(buffer: List[Int8]) -> String:
-    return String(unsafe_from_utf8_ptr=buffer.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=buffer.unsafe_ptr().bitcast[UInt8](), length=len(buffer) - 1))
 
 
 struct Hailo10HSession:

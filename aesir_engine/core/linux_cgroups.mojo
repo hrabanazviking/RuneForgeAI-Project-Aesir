@@ -53,7 +53,7 @@ def read_kernel_observation(path: String, required: Bool = True) raises -> Strin
     if len(output) == 0:
         raise Error("Empty kernel memory observation")
     output.append(0)
-    return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
 
 
 def checked_cgroup_path(path: String) raises -> String:
@@ -93,7 +93,7 @@ def decode_mount_path(encoded: String) raises -> String:
             raise Error("Unknown mountinfo path escape")
         i += 4
     output.append(0)
-    return checked_cgroup_path(String(unsafe_from_utf8_ptr=output.unsafe_ptr()))
+    return checked_cgroup_path(String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1)))
 
 
 def unified_membership(text: String) raises -> String:

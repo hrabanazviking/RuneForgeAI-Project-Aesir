@@ -89,7 +89,7 @@ docs/janas/J038_PLACEMENT_MEASUREMENT_HARNESS.md.
 """
 
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from std.memory import Pointer
 
 from core.placement_options import (
@@ -128,7 +128,7 @@ comptime WORKLOAD_PROMPT = 1
 def monotonic_ns() raises -> Int:
     """CLOCK_MONOTONIC in nanoseconds (the tree's clock_gettime
     FFI shape, cf. core/generation_control.mojo at ms precision)."""
-    var ts = InlineArray[Int64, 2](fill=0)
+    var ts = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
         raise Error("PlacementHarness: cannot observe monotonic clock")
     if ts[0] < 0 or ts[1] < 0 or ts[1] >= 1000000000:

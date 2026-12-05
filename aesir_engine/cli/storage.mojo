@@ -4,7 +4,7 @@
 from std.ffi import external_call
 from std.memory import Pointer
 from std.memory.alloc import alloc, Layout
-from std.collections import Dict, InlineArray
+from std.collections import Dict
 from core.posix_process import run_checked_argv_bytes
 from core.text_admission import admit_text_bytes
 from config import validate_model_store_path
@@ -75,7 +75,7 @@ def lease_direct_model_path(path: String) raises -> BlobResidencyLease:
     var fd = external_call["open64", Int32](encoded.unsafe_ptr(), Int32(526336), Int32(0))
     if fd < 0:
         raise Error("cannot open direct model path for residency lease")
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if (external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0 or
             stat[3] & 61440 != 32768 or stat[6] == 0 or
             external_call["flock", Int32](fd, 1) != 0):
@@ -295,7 +295,7 @@ def _read_optional_text(path: String) raises -> String:
         if errno_pointer.unsafe_load() == 2:
             return String("")
         raise Error("unable to open model catalog: " + path)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect model catalog: " + path)
@@ -508,7 +508,7 @@ def _digest_open_fd(fd: Int32) raises -> String:
     for index in range(64):
         digest_bytes.append(Int8(output[index]))
     digest_bytes.append(0)
-    var digest = String(unsafe_from_utf8_ptr=digest_bytes.unsafe_ptr())
+    var digest = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=digest_bytes.unsafe_ptr().bitcast[UInt8](), length=len(digest_bytes) - 1))
     _validate_sha256_hex(digest)
     return digest
 
@@ -544,7 +544,7 @@ def _open_blob_by_digest(
     )
     if fd < 0:
         raise Error("referenced model blob is missing: sha256:" + digest)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect referenced model blob: sha256:" + digest)
@@ -571,7 +571,7 @@ def _ingest_blob_locked(root_fd: Int32, source_path: String) raises -> BlobRecor
     )
     if source_fd < 0:
         raise Error("unable to open model blob source: " + clean_source)
-    var source_stat = InlineArray[UInt64, 18](fill=0)
+    var source_stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](source_fd, source_stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](source_fd)
         raise Error("unable to inspect model blob source")

@@ -7,7 +7,7 @@ requires their outputs to agree, measures both with CLOCK_MONOTONIC, and only
 then publishes a result to the caller and cache.
 """
 
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.math import isinf, isnan
 from std.memory import Pointer
@@ -180,7 +180,7 @@ def get_quantization_format_info(
 
 
 def monotonic_nanoseconds() raises -> Int:
-    var timestamp = InlineArray[Int64, 2](fill=0)
+    var timestamp = Array[Int64, 2](fill=0)
     if (
         external_call["clock_gettime", Int32](
             Int32(1), timestamp.unsafe_ptr()
@@ -242,7 +242,7 @@ def _cache_hex_decode(value: String) raises -> String:
         var low = _cache_hex_nibble(Int(source[index + 1]))
         decoded.append(Int8((high << 4) | low))
     decoded.append(0)
-    return String(unsafe_from_utf8_ptr=decoded.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=decoded.unsafe_ptr().bitcast[UInt8](), length=len(decoded) - 1))
 
 
 def _parse_cache_int(value: String, label: String, maximum: Int) raises -> Int:

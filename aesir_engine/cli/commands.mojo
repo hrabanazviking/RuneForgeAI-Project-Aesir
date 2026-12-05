@@ -29,7 +29,7 @@ from server.api import json_escape_string
 from std.ffi import external_call
 from std.memory import Pointer
 from std.memory.alloc import alloc, Layout
-from std.collections import InlineArray
+
 from hailo10h_direct import Hailo10HSession
 
 
@@ -690,7 +690,7 @@ def _read_bounded_modelfile(path: String) raises -> String:
     _ = path_bytes
     if fd < 0:
         raise Error("unable to open Modelfile: " + clean)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect Modelfile: " + clean)
@@ -730,7 +730,7 @@ def _read_bounded_modelfile(path: String) raises -> String:
     if len(content) == 0:
         raise Error("Modelfile must not be empty")
     content.append(0)
-    return String(unsafe_from_utf8_ptr=content.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=content.unsafe_ptr().bitcast[UInt8](), length=len(content) - 1))
 
 
 def _is_catalog_command(command: String) -> Bool:

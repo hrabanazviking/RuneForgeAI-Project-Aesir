@@ -1,5 +1,5 @@
 """Test-owned independent rows retain original per-cell arithmetic."""
-from std.gpu import block_idx
+from max.gpu import block_idx
 from core.gemma4_kernels import Floats
 from core.llama3_kernels import llama_residual_cell, llama_silu_cell
 

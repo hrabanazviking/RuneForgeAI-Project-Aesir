@@ -38,7 +38,7 @@
 # hipErrorNoDevice upstream of this gateway).
 
 from std.ffi import external_call
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.memory import Pointer
 from core.amd_gate import AMDGate
 from core.hip_memory import HipMemory

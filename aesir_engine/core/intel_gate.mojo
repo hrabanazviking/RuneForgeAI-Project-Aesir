@@ -21,7 +21,7 @@ struct IntelGate:
     @staticmethod
     def get_handle() -> Optional[Pointer[Int8, MutUntrackedOrigin]]:
         """Loads libze_loader.so or libze_intel_gpu.so handle via dlopen, or returns None."""
-        var path1 = InlineArray[Int8, 32](fill=0)
+        var path1 = Array[Int8, 32](fill=0)
         var p1_bytes = String("libze_loader.so").as_bytes()
         for i in range(len(p1_bytes)):
             path1[i] = Int8(p1_bytes[i])
@@ -29,7 +29,7 @@ struct IntelGate:
         if Int(h1) != 0:
             return Optional[Pointer[Int8, MutUntrackedOrigin]](h1)
 
-        var path2 = InlineArray[Int8, 32](fill=0)
+        var path2 = Array[Int8, 32](fill=0)
         var p2_bytes = String("libze_intel_gpu.so").as_bytes()
         for i in range(len(p2_bytes)):
             path2[i] = Int8(p2_bytes[i])

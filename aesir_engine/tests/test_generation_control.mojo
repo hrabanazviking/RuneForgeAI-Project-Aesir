@@ -1,5 +1,5 @@
 """Native deadline and pollable cancellation checks without a model/GPU."""
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from core.generation_control import GenerationControl, cancellation_ready, monotonic_milliseconds
 from cli.interrupts import ChatInterrupts, consume_interrupts
@@ -55,8 +55,8 @@ def exercise_generation_sigint() raises:
 
 
 def test_generation_sigint() raises:
-    var before = InlineArray[UInt64, 16](fill=0)
-    var after = InlineArray[UInt64, 16](fill=0)
+    var before = Array[UInt64, 16](fill=0)
+    var after = Array[UInt64, 16](fill=0)
     if external_call["pthread_sigmask", Int32](Int32(0), Int(0), Int(before.unsafe_ptr())) != 0:
         raise Error("Cannot query original signal mask")
     exercise_generation_sigint()

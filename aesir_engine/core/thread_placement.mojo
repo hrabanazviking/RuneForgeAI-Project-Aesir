@@ -50,7 +50,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.observation_integer import bounded_decimal
 
@@ -475,7 +475,7 @@ def apply_affinity(cpus: List[Int]) raises:
 def current_affinity() raises -> List[Int]:
     """The calling thread's real affinity mask, read back from the
     kernel (sched_getaffinity via the affinity shim), ascending."""
-    var buf = InlineArray[Int64, 1024](fill=0)
+    var buf = Array[Int64, 1024](fill=0)
     var n = external_call["aesir_aff_read", Int64](
         buf.unsafe_ptr(), Int64(1024)
     )

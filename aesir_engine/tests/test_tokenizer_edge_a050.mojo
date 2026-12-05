@@ -109,7 +109,7 @@ def test_tokenizer_edge_unicode_emoji() raises:
     var comb_raw = List[Int8]()
     comb_raw.append(Int8(0x65)); comb_raw.append(Int8(0xCC))
     comb_raw.append(Int8(0x81)); comb_raw.append(0)
-    var combining = String(unsafe_from_utf8_ptr=comb_raw.unsafe_ptr())
+    var combining = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=comb_raw.unsafe_ptr().bitcast[UInt8](), length=len(comb_raw) - 1))
     _expect("combining", w.encode(combining, False), _ids(14, 1204, 1129))
     _expect("arabic", w.encode("سلام", False),
             _ids(1216, 1179, 1217, 1132, 1216, 1167, 1217, 1133))
@@ -161,7 +161,7 @@ def test_tokenizer_edge_control_tokens() raises:
 
 def _expect_invalid(mut raw: List[Int8]) raises:
     raw.append(0)
-    var text = String(unsafe_from_utf8_ptr=raw.unsafe_ptr())
+    var text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=raw.unsafe_ptr().bitcast[UInt8](), length=len(raw) - 1))
     var w = RuneWeaver()
     w.unknown_token_id = 99
     var encoded = w.encode(text, False)

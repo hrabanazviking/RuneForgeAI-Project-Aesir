@@ -21,7 +21,7 @@ suite, and no speed is proved or claimed.
 """
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.cross_model_pairing import (
     FAMILY_QWEN3,
@@ -102,11 +102,11 @@ def expect_contains(text: String, needle: String, what: String) raises:
 
 
 def _set_env(name: String, value: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         name_buf[i] = Int8(name_bytes[i])
-    var value_buf = InlineArray[Int8, 128](fill=0)
+    var value_buf = Array[Int8, 128](fill=0)
     var value_bytes = value.as_bytes()
     for i in range(len(value_bytes)):
         value_buf[i] = Int8(value_bytes[i])
@@ -116,7 +116,7 @@ def _set_env(name: String, value: String):
 
 
 def _unset_env(name: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         name_buf[i] = Int8(name_bytes[i])
@@ -124,7 +124,7 @@ def _unset_env(name: String):
 
 
 def _env_value(name: String) -> Tuple[Bool, String]:
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

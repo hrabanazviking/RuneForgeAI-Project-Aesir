@@ -8,7 +8,7 @@
 from std.ffi import external_call
 from std.memory import Pointer
 from std.memory.alloc import alloc, Layout
-from std.collections import InlineArray
+
 
 from std.cli import env
 from cli.modelfile import parse_int
@@ -16,7 +16,7 @@ from cli.modelfile import parse_int
 
 @always_inline
 def os_is_linux() -> Bool:
-    var buf = InlineArray[Int8, 512](fill=0)
+    var buf = Array[Int8, 512](fill=0)
     var res = external_call["uname", Int32](buf.unsafe_ptr())
     if res != 0:
         return False
@@ -29,7 +29,7 @@ def os_is_linux() -> Bool:
 
 @always_inline
 def os_is_macos() -> Bool:
-    var buf = InlineArray[Int8, 512](fill=0)
+    var buf = Array[Int8, 512](fill=0)
     var res = external_call["uname", Int32](buf.unsafe_ptr())
     if res != 0:
         return False

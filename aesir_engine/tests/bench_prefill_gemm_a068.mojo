@@ -21,7 +21,7 @@ from core.vulkan_gemm import VulkanGemm
 
 
 def monotonic_ns() raises -> Int:
-    var ts = InlineArray[Int64, 2](fill=0)
+    var ts = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
         raise Error("A068: cannot observe monotonic clock")
     if ts[0] < 0 or ts[1] < 0 or ts[1] >= 1000000000:

@@ -445,7 +445,7 @@ def test_unicode_normalization_adversarial() raises:
 
 def assert_invalid_utf8_fails_closed(mut raw: List[Int8]) raises:
     raw.append(0)
-    var text = String(unsafe_from_utf8_ptr=raw.unsafe_ptr())
+    var text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=raw.unsafe_ptr().bitcast[UInt8](), length=len(raw) - 1))
     var weaver = RuneWeaver()
     weaver.unknown_token_id = 99
     var encoded = weaver.encode(text, False)
@@ -484,7 +484,7 @@ def test_invalid_utf8_rejection() raises:
     var bos_invalid = List[Int8]()
     bos_invalid.append(Int8(0xC3))
     bos_invalid.append(0)
-    var bos_text = String(unsafe_from_utf8_ptr=bos_invalid.unsafe_ptr())
+    var bos_text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=bos_invalid.unsafe_ptr().bitcast[UInt8](), length=len(bos_invalid) - 1))
     var bos_weaver = RuneWeaver()
     bos_weaver.unknown_token_id = 99
     var with_bos = bos_weaver.encode(bos_text, True)
@@ -523,7 +523,7 @@ def test_invalid_utf8_adversarial() raises:
     maximum_scalar.append(Int8(0xBF))
     maximum_scalar.append(Int8(0xBF))
     maximum_scalar.append(0)
-    var max_text = String(unsafe_from_utf8_ptr=maximum_scalar.unsafe_ptr())
+    var max_text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=maximum_scalar.unsafe_ptr().bitcast[UInt8](), length=len(maximum_scalar) - 1))
     var raw = RuneWeaver().encode(max_text, False)
     if len(raw) != 4 or raw[0] != 0xF4 or raw[1] != 0x8F or raw[2] != 0xBF or raw[3] != 0xBF:
         raise Error("valid U+10FFFF boundary was rejected or changed")
@@ -534,7 +534,7 @@ def test_invalid_utf8_integration() raises:
     invalid.append(Int8(0xC3))
     invalid.append(Int8(0x28))
     invalid.append(0)
-    var text = String(unsafe_from_utf8_ptr=invalid.unsafe_ptr())
+    var text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=invalid.unsafe_ptr().bitcast[UInt8](), length=len(invalid) - 1))
     var weaver = RuneWeaver()
     weaver.unknown_token_id = 99
     weaver.add_token("<unk>", 99)
@@ -552,7 +552,7 @@ def test_invalid_utf8_single_byte_sweep() raises:
         var raw = List[Int8]()
         raw.append(Int8(value))
         raw.append(0)
-        var text = String(unsafe_from_utf8_ptr=raw.unsafe_ptr())
+        var text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=raw.unsafe_ptr().bitcast[UInt8](), length=len(raw) - 1))
         var weaver = RuneWeaver()
         weaver.unknown_token_id = 77
         var encoded = weaver.encode(text, False)

@@ -6,7 +6,7 @@ except `format` and `keep_alive`: both are accepted and passed through (see
 OllamaRequest._parse_format / _parse_keep_alive for why ignoring them is safe).
 """
 from aesir import NativeSamplingConfig, bounded_decimal
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from core.sampling_options import with_sampling_option
 from server.api import json_escape_string
@@ -374,18 +374,18 @@ def ollama_done_reason(reason: String) -> String:
 
 def ollama_created_at() raises -> String:
     """Returns the current UTC wall clock in Ollama's RFC3339 shape."""
-    var timestamp = InlineArray[Int64, 1](fill=0)
+    var timestamp = Array[Int64, 1](fill=0)
     if external_call["time", Int64](timestamp.unsafe_ptr()) < 0:
         raise Error("Cannot observe response wall clock")
     # glibc x86-64 struct tm is 56 bytes; seven Int64 slots preserve alignment.
-    var utc = InlineArray[Int64, 7](fill=0)
+    var utc = Array[Int64, 7](fill=0)
     if external_call["gmtime_r", Int](timestamp.unsafe_ptr(), utc.unsafe_ptr()) == 0:
         raise Error("Cannot convert response wall clock to UTC")
-    var output = InlineArray[Int8, 32](fill=0)
+    var output = Array[Int8, 32](fill=0)
     var format = String("%Y-%m-%dT%H:%M:%SZ")
     if external_call["strftime", Int](output.unsafe_ptr(), 32, format.as_bytes().unsafe_ptr(), utc.unsafe_ptr()) != 20:
         raise Error("Cannot format response wall clock")
-    return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=20))
 
 
 def ollama_generate_response(model: String, answer: String, finish_reason: String,

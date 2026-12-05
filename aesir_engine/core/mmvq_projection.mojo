@@ -32,10 +32,10 @@ kernel beside it, selected only when the session's MmvqConfig
 enables the tensor's class.
 """
 from std.memory import Pointer, bitcast
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.sys import inlined_assembly
-from std.collections import InlineArray
+
 from core.packed_quantization import Bytes
 
 comptime MmvqFloats = Pointer[Float32, MutUntrackedOrigin]
@@ -80,7 +80,7 @@ def quantize_q8_1_kernel(
             if av > mx:
                 mx = av
         var d = Float32(1) if mx == 0 else mx / 127
-        var qs = InlineArray[Int32, 32](fill=0)
+        var qs = Array[Int32, 32](fill=0)
         var sum: Int32 = 0
         for i in range(32):
             var r = a.unsafe_load(base + i) / d

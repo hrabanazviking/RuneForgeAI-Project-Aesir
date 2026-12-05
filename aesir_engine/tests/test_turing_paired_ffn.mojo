@@ -50,7 +50,7 @@ def exercise[kind: Int,batch: Int](ctx: DeviceContext,w: DeviceBuffer[DType.uint
     left: Int,right: Int,columns: Int,rows: Int,tokens: Int,index: Int,real: Bool) raises -> Int:
     var span = ((rows+31)//32)*32
     var src = 17
-    var offsets = InlineArray[Int,6](fill=0)
+    var offsets = Array[Int,6](fill=0)
     offsets[0] = src+columns+13
     for i in range(1,6): offsets[i] = offsets[i-1]+span+13
     var stride = offsets[5]+span+17

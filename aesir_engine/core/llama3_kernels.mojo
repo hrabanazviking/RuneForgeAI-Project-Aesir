@@ -4,8 +4,8 @@ GGUF Llama Q/K matrices use adjacent-pair RoPE. KV storage is F16, while
 dot products, softmax and residual activations accumulate in F32.
 """
 from std.memory import Pointer
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.math import exp, log, cos, sin, sqrt, floor
 from core.gemma4_kernels import Floats
 from core.packed_quantization import Bytes

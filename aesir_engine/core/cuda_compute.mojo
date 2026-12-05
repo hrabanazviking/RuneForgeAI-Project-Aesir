@@ -2,7 +2,7 @@
 # GPU-3: reusable selected-device CUDA F16 GEMM execution.
 
 from max.gpu.host import DeviceContext
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.memory import Pointer
 from std.math import exp, sqrt, cos, sin
 

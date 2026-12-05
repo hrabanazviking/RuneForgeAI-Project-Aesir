@@ -3,7 +3,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 
 def _hf_cstring(value: String) raises -> List[Int8]:
@@ -93,7 +93,7 @@ def _hf_run_checked(args: List[String]) raises -> String:
     if read_failed:
         raise Error("Hugging Face subprocess output invalid or too large")
     output.append(0)
-    return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
 
 
 def _hf_validate_path(value: String, label: String) raises:
@@ -152,7 +152,7 @@ def _hf_filename(path: String) raises -> String:
 def _hf_same_inode(
     directory_fd: Int32, name: List[Int8], device: UInt64, inode: UInt64,
 ) -> Bool:
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     # AT_SYMLINK_NOFOLLOW: a replacement symlink must never compare equal.
     if external_call["fstatat", Int32](
         directory_fd, name.unsafe_ptr(), stat.unsafe_ptr(), Int32(256)
@@ -425,7 +425,7 @@ struct HuggingFaceSeer:
         if directory_fd < 0:
             raise Error("Hugging Face output parent must be a safe directory")
         var target = _hf_cstring(target_name)
-        var target_stat = InlineArray[UInt64, 18](fill=0)
+        var target_stat = Array[UInt64, 18](fill=0)
         if external_call["fstatat", Int32](
             directory_fd, target.unsafe_ptr(), target_stat.unsafe_ptr(), Int32(256)
         ) == 0:
@@ -461,13 +461,13 @@ struct HuggingFaceSeer:
                 staged_full.unsafe_ptr(), Int32(524288)
             )
             if fd >= 0:
-                staged_path = String(unsafe_from_utf8_ptr=staged_full.unsafe_ptr())
+                staged_path = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=staged_full.unsafe_ptr().bitcast[UInt8](), length=len(staged_full) - 1))
                 stage_name = _hf_filename(staged_path)
                 staged = _hf_cstring(stage_name)
         if fd < 0:
             _ = external_call["close", Int32](directory_fd)
             raise Error("Hugging Face cannot lock staging file; another pull may be active")
-        var stat = InlineArray[UInt64, 18](fill=0)
+        var stat = Array[UInt64, 18](fill=0)
         if (external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0
                 or stat[3] & 61440 != 32768
                 or stat[3] >> 32 != UInt64(external_call["geteuid", UInt32]())
@@ -529,7 +529,7 @@ struct HuggingFaceSeer:
                 target.unsafe_ptr(), Int32(1024)
             ) != 0:
                 raise Error("Hugging Face cannot publish download; destination may exist")
-            var published_stat = InlineArray[UInt64, 18](fill=0)
+            var published_stat = Array[UInt64, 18](fill=0)
             if (external_call["fstatat", Int32](
                     directory_fd, target.unsafe_ptr(), published_stat.unsafe_ptr(),
                     Int32(256)

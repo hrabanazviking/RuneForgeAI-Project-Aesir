@@ -227,7 +227,7 @@ struct VulkanContext(Copyable, ImplicitlyCopyable):
             external_call["aesir_vk_destroy_instance", NoneType](instance)
             Self._raise_for_rc("select_device", rc)
         var qf_index = Self.require_valid_queue_family(Int(qf))
-        var name_buf = InlineArray[UInt8, 256](fill=0)
+        var name_buf = Array[UInt8, 256](fill=0)
         var vendor: UInt32 = 0
         var device_id: UInt32 = 0
         var api_version: UInt32 = 0
@@ -240,8 +240,11 @@ struct VulkanContext(Copyable, ImplicitlyCopyable):
         if rc != VK_SUCCESS:
             external_call["aesir_vk_destroy_instance", NoneType](instance)
             Self._raise_for_rc("device_info", rc)
+        var name_len = 0
+        while name_len < 256 and name_buf[name_len] != 0:
+            name_len += 1
         var info = VulkanDeviceInfo(
-            String(unsafe_from_utf8_ptr=name_buf.unsafe_ptr()),
+            String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=name_buf.unsafe_ptr(), length=name_len)),
             Int(vendor), Int(device_id), Int(api_version),
             Int(device_type), Int(dev_index), qf_index, Int(qf_count),
         )

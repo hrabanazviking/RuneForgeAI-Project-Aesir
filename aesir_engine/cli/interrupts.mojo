@@ -1,5 +1,5 @@
 """Linux chat/service signal ownership without async Mojo signal handlers."""
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import Pointer
 from std.sys import argv
@@ -14,13 +14,13 @@ def prepare_chat_process(include_termination: Bool = False) raises:
     signal handler executes Mojo. Preserve argv/environment and the process ID.
     This belongs only to the executable; embedding callers own their signals.
     """
-    var old_mask = InlineArray[UInt64, 16](fill=0)
+    var old_mask = Array[UInt64, 16](fill=0)
     if external_call["pthread_sigmask", Int32](Int32(0), Int(0), Int(old_mask.unsafe_ptr())) != 0:
         raise Error("Cannot observe native launch signal mask")
     var required_mask = UInt64(16386) if include_termination else UInt64(2)
     if old_mask[0] & required_mask == required_mask:
         return
-    var mask = InlineArray[UInt64, 16](fill=0)
+    var mask = Array[UInt64, 16](fill=0)
     if external_call["sigemptyset", Int32](mask.unsafe_ptr()) != 0 or external_call["sigaddset", Int32](mask.unsafe_ptr(), Int32(2)) != 0:
         raise Error("Cannot prepare native launch signal set")
     if include_termination and external_call["sigaddset", Int32](mask.unsafe_ptr(), Int32(15)) != 0:
@@ -51,7 +51,7 @@ def prepare_chat_process(include_termination: Bool = False) raises:
 def consume_interrupts(fd: Int) -> Bool:
     if fd < 0:
         return False
-    var info = InlineArray[UInt64, 16](fill=0)
+    var info = Array[UInt64, 16](fill=0)
     var consumed = False
     while True:
         var count = external_call["read", Int](fd, info.unsafe_ptr(), Int(128))
@@ -66,14 +66,14 @@ def consume_interrupts(fd: Int) -> Bool:
 
 struct ChatInterrupts:
     var fd: Int
-    var old_mask: InlineArray[UInt64, 16]
+    var old_mask: Array[UInt64, 16]
     var active: Bool
 
     def __init__(out self, include_termination: Bool = False) raises:
         self.fd = -1
-        self.old_mask = InlineArray[UInt64, 16](fill=0)
+        self.old_mask = Array[UInt64, 16](fill=0)
         self.active = False
-        var mask = InlineArray[UInt64, 16](fill=0)
+        var mask = Array[UInt64, 16](fill=0)
         if external_call["sigemptyset", Int32](mask.unsafe_ptr()) != 0 or external_call["sigaddset", Int32](mask.unsafe_ptr(), Int32(2)) != 0:
             raise Error("Cannot configure SIGINT set")
         if include_termination and external_call["sigaddset", Int32](mask.unsafe_ptr(), Int32(15)) != 0:
@@ -108,9 +108,9 @@ struct InterruptibleLine:
 
 def read_interruptible_line_result(fd: Int) raises -> InterruptibleLine:
     var bytes = List[Int8]()
-    var input_byte = InlineArray[Int8, 1](fill=0)
+    var input_byte = Array[Int8, 1](fill=0)
     while True:
-        var descriptors = InlineArray[UInt64, 2](fill=0)
+        var descriptors = Array[UInt64, 2](fill=0)
         descriptors[0] = UInt64(1) << 32
         descriptors[1] = UInt64(UInt32(fd)) | (UInt64(1) << 32)
         var result = external_call["poll", Int32](descriptors.unsafe_ptr(), UInt64(2), Int32(-1))
@@ -129,7 +129,7 @@ def read_interruptible_line_result(fd: Int) raises -> InterruptibleLine:
                 return InterruptibleLine("", False, True)
             bytes.append(0)
             return InterruptibleLine(
-                String(unsafe_from_utf8_ptr=bytes.unsafe_ptr()), False, True
+                String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=bytes.unsafe_ptr().bitcast[UInt8](), length=len(bytes) - 1)), False, True
             )
         if input_byte[0] == 10:
             break
@@ -141,7 +141,7 @@ def read_interruptible_line_result(fd: Int) raises -> InterruptibleLine:
             raise Error("Chat input line exceeds 64 KiB")
     bytes.append(0)
     return InterruptibleLine(
-        String(unsafe_from_utf8_ptr=bytes.unsafe_ptr()), False, False
+        String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=bytes.unsafe_ptr().bitcast[UInt8](), length=len(bytes) - 1)), False, False
     )
 
 

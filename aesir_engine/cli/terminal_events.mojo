@@ -1,6 +1,6 @@
 """Poll raw terminal bytes into validated editor events."""
 
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import Pointer
 from cli.chat_compose import COMPOSE_MAX_BYTES, COMPOSE_MAX_LINES
@@ -96,7 +96,7 @@ struct TerminalEventReader:
                         self.paste_bytes = List[Int8]()
                         return TerminalEvent(KEY_PASTE_REJECTED)
                     self.paste_bytes.append(0)
-                    var content = String(unsafe_from_utf8_ptr=self.paste_bytes.unsafe_ptr())
+                    var content = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=self.paste_bytes.unsafe_ptr().bitcast[UInt8](), length=len(self.paste_bytes) - 1))
                     self.paste_bytes = List[Int8]()
                     return TerminalEvent(KEY_PASTE_END, content)
                 return TerminalEvent(KEY_PENDING)
@@ -132,7 +132,7 @@ struct TerminalEventReader:
     ) raises -> TerminalEvent:
         if idle_timeout_ms != -1 and (idle_timeout_ms < 50 or idle_timeout_ms > 60000):
             raise Error("Terminal idle timeout must be 50..60000 ms")
-        var input_byte = InlineArray[UInt8, 1](fill=0)
+        var input_byte = Array[UInt8, 1](fill=0)
         while True:
             var timeout = idle_timeout_ms
             if self.keys.state != 0 and not self.in_paste:
@@ -141,7 +141,7 @@ struct TerminalEventReader:
             elif self.utf8.expected != 0 and not self.in_paste:
                 if timeout < 0 or timeout > 250:
                     timeout = 250
-            var descriptors = InlineArray[UInt64, 2](fill=0)
+            var descriptors = Array[UInt64, 2](fill=0)
             descriptors[0] = UInt64(1) << 32
             var count = UInt64(1)
             if interrupt_fd >= 0:

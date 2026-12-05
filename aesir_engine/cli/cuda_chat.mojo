@@ -1,6 +1,6 @@
 """Native CUDA chat orchestration and durable, exclusive transcript output."""
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from aesir import Gemma4CUDASession, Llama3CUDASession, NativeModelPlan, choose_native_cuda_plan, NativeSamplingConfig, GenerationControl, bounded_decimal, monotonic_milliseconds, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec, LutConfig, lut_config_from_spec, FlashConfig, flash_config_from_spec, SpecConfig, spec_config_from_spec, CensusConfig, census_config_from_spec, VramDietConfig, vram_diet_config_from_spec
 from cli.hardware import parse_device_index, parse_reserve_bytes
 from cli.sampling import with_sampling_option, sampling_option_name, sampling_decimal_text
@@ -44,7 +44,7 @@ struct ChatTranscript:
     def __init__(out self, path: String, inherited_fd: Int = -1) raises:
         self.fd = -1
         if inherited_fd >= 0:
-            var stat = InlineArray[UInt64, 18](fill=0)
+            var stat = Array[UInt64, 18](fill=0)
             if external_call["fstat", Int32](Int32(inherited_fd), stat.unsafe_ptr()) != 0:
                 raise Error("Cannot inspect resumed transcript descriptor")
             var mode = stat[3] & 4294967295

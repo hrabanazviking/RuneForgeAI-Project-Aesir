@@ -93,7 +93,7 @@ docs/janas/J039_THREAD_TOPOLOGY.md.
 """
 
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from std.memory import Pointer
 from std.memory.alloc import alloc
 
@@ -315,12 +315,12 @@ def _set_env(name: String, value: String):
     back (the live proof in the test suite), so a silent setenv
     failure would surface as a wrong chunk count, never as a
     quietly serial 'threaded' timing."""
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         if i < 31:
             name_buf[i] = Int8(name_bytes[i])
-    var value_buf = InlineArray[Int8, 32](fill=0)
+    var value_buf = Array[Int8, 32](fill=0)
     var value_bytes = value.as_bytes()
     for i in range(len(value_bytes)):
         if i < 31:
@@ -331,7 +331,7 @@ def _set_env(name: String, value: String):
 
 
 def _unset_env(name: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         if i < 31:

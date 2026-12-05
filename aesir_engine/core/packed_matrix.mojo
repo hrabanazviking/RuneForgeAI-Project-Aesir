@@ -6,10 +6,10 @@ bank conflicts. Column-chronological F32 dots differ from warp reduction order.
 All threads execute both barriers even in row/token tails.
 """
 from std.memory import stack_allocation, AddressSpace
-from std.gpu import block_idx, thread_idx
+from max.gpu import block_idx, thread_idx
 from max.gpu import barrier
 from max.gpu.host import DeviceContext, DeviceBuffer
-from std.collections import InlineArray
+
 from core.packed_quantization import Bytes, packed_block_group
 from core.packed_projection import ProjectionFloats
 
@@ -31,7 +31,7 @@ def packed_matrix_kernel[kind: Int, batch: Int, tile_rows: Int = 32, tile_column
     var tid = Int(thread_idx.x)
     var first_row = Int(block_idx.x) * tile_rows
     var lane = tid % 32
-    var totals = InlineArray[Float32, outputs](fill=0)
+    var totals = Array[Float32, outputs](fill=0)
     var columns = Int(columns_arg)
     for block in range(columns // 256):
         comptime for section in range(256 // tile_columns):

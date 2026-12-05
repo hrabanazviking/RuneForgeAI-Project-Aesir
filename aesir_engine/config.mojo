@@ -5,7 +5,7 @@ from std.math import isinf, isnan
 from std.ffi import external_call
 from std.memory import Pointer
 from core.text_admission import admit_text_bytes
-from std.collections import Dict, InlineArray
+from std.collections import Dict
 
 
 comptime MAX_CONFIG_BYTES = 1024 * 1024
@@ -319,7 +319,7 @@ struct ConfigJSONParser:
             else:
                 raise Error("invalid configuration string escape")
         output.append(0)
-        var result = String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+        var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
         _ = output
         return result
 
@@ -567,7 +567,7 @@ def load_config_file(path: String) raises -> AesirConfig:
     _ = path_bytes
     if fd < 0:
         raise Error("unable to read configuration '" + clean_path + "'")
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect configuration '" + clean_path + "'")

@@ -13,7 +13,7 @@ J-091 evidence). No inference, no device, no engine: parsing only.
 """
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.placement_options import (
     DEVICE_CPU,
@@ -506,11 +506,11 @@ def test_argv_scan() raises:
 
 
 def _set_env(name: String, value: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         name_buf[i] = Int8(name_bytes[i])
-    var value_buf = InlineArray[Int8, 64](fill=0)
+    var value_buf = Array[Int8, 64](fill=0)
     var value_bytes = value.as_bytes()
     for i in range(len(value_bytes)):
         value_buf[i] = Int8(value_bytes[i])
@@ -520,7 +520,7 @@ def _set_env(name: String, value: String):
 
 
 def _unset_env(name: String):
-    var name_buf = InlineArray[Int8, 32](fill=0)
+    var name_buf = Array[Int8, 32](fill=0)
     var name_bytes = name.as_bytes()
     for i in range(len(name_bytes)):
         name_buf[i] = Int8(name_bytes[i])

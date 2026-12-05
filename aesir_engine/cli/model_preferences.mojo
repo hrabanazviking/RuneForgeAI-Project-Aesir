@@ -2,7 +2,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import Dict, InlineArray
+from std.collections import Dict
 from config import validate_model_store_path
 from cli.manifest import RuneModelStore, normalize_model_reference, validate_model_component
 from cli.storage import load_catalog_at_locked_root
@@ -246,7 +246,7 @@ def _read_preferences(root_fd: Int32, require_existing: Bool = False) raises -> 
                 raise Error("model preferences are not configured; create an alias or favorite first")
             return ModelPreferences()
         raise Error("unable to open model preferences")
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect model preferences")

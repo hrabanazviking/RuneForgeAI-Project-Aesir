@@ -27,8 +27,8 @@ the whole group from cache, the grouped-read structure the GQA
 successor called for, expressed warp-per-head on this stack.
 """
 from std.memory import Pointer
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.math import exp
 
 comptime FlashFloats = Pointer[Float32, MutUntrackedOrigin]
@@ -53,7 +53,7 @@ def flash_attention_kernel[width: Int](a: FlashFloats, kv: FlashFloats,
         var chunk = (count + splits - 1) // splits
         var t_begin = split * chunk
         var t_end = min(count, t_begin + chunk)
-        var acc = InlineArray[Float32, width // 32](fill=Float32(0.0))
+        var acc = Array[Float32, width // 32](fill=Float32(0.0))
         var m: Float32 = -3.4028235e38
         var l: Float32 = 0.0
         var kbase = offset + kv_head * width

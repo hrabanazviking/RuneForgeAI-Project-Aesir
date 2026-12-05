@@ -1,7 +1,7 @@
 """Optional bounded runtime-group staging; original kernels/defaults stay."""
-from std.gpu import block_idx, thread_idx
+from max.gpu import block_idx, thread_idx
 from std.memory import stack_allocation, AddressSpace
-from std.collections import InlineArray
+
 from max.gpu import barrier
 from max.gpu.host import DeviceContext, DeviceBuffer
 from max.gpu.host.device_context import DeviceFunction
@@ -72,7 +72,7 @@ def loop_turing_kernel[kind: Int,batch: Int,tile_rows: Int,tile_columns: Int = 3
     var first_row = Int(block_idx.x)*tile_rows
     var rows = Int(rows_arg)
     var columns = Int(columns_arg)
-    var totals = InlineArray[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
+    var totals = Array[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
     for block in range(columns//256):
         for section in range(8):
             # Coalesced original 32-column format decoding; every shared cell

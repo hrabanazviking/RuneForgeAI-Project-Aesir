@@ -1,6 +1,6 @@
 # StateVault: strict restart-safe checkpoint marker storage for Linux
 
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import Pointer
 from core.observation_integer import bounded_decimal
@@ -24,7 +24,7 @@ def _vault_cstring(value: String) raises -> List[Int8]:
 
 
 def _vault_realtime_seconds() raises -> Int64:
-    var timestamp = InlineArray[Int64, 2](fill=0)
+    var timestamp = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(0), timestamp.unsafe_ptr()) != 0:
         raise Error("StateVault cannot observe the realtime clock")
     if timestamp[0] <= 0:
@@ -148,7 +148,7 @@ def _vault_read(path: String) raises -> String:
     )
     if fd < 0:
         raise Error("StateVault cannot open checkpoint")
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("StateVault cannot inspect checkpoint")

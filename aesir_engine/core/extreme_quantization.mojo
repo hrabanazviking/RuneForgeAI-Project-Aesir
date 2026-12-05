@@ -234,7 +234,7 @@ def iq_grid_materialize(
 def _iq_grid_heap(kind: Int) -> Pointer[UInt16, MutUntrackedOrigin]:
     """Heap-materialize the IQ grid for kind; the caller frees the
     returned pointer with unsafe_free(). The grid must NOT live in a
-    stack InlineArray in a decoding frame: this toolchain's liveness
+    stack Array in a decoding frame: this toolchain's liveness
     analysis can reuse the stack slot while the grid is still live,
     silently corrupting decodes in that frame (the phase-3 lesson
     behind core.compute.iq_grid_alloc, re-proven in S-087: the
@@ -475,7 +475,7 @@ def _iq1_m_scale_d(data: Pointer[UInt8, MutUntrackedOrigin], block_base: Int) ->
     var sc2 = Int(_read_u16_le(data, block_base + 52))
     var sc3 = Int(_read_u16_le(data, block_base + 54))
     var bits = UInt16((sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000))
-    var buf = InlineArray[UInt16, 1](fill=bits)
+    var buf = Array[UInt16, 1](fill=bits)
     return buf.unsafe_ptr().unsafe_bitcast[Float16]().unsafe_load().cast[DType.float32]()
 
 

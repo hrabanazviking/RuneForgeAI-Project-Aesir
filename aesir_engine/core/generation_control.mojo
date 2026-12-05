@@ -4,14 +4,14 @@ The caller owns an optional pollable cancellation descriptor for the complete
 session use. The core never consumes or closes that descriptor. This is not
 preemption of an in-flight GPU operation and is not a hard real-time deadline.
 """
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import Pointer
 from core.sampling_config import NativeSamplingConfig
 
 
 def monotonic_milliseconds() raises -> Int:
-    var timestamp = InlineArray[Int64, 2](fill=0)
+    var timestamp = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), timestamp.unsafe_ptr()) != 0:
         raise Error("Cannot observe monotonic generation clock")
     if timestamp[0] < 0 or timestamp[0] > 9223372036854775 or timestamp[1] < 0 or timestamp[1] >= 1000000000:
@@ -27,7 +27,7 @@ def cancellation_ready(fd: Int) raises -> Bool:
     if fd < 0:
         return False
     # Linux x86-64 pollfd: int32 fd, int16 events, int16 revents.
-    var descriptor = InlineArray[UInt64, 1](fill=UInt64(fd) | (UInt64(1) << 32))
+    var descriptor = Array[UInt64, 1](fill=UInt64(fd) | (UInt64(1) << 32))
     while True:
         var result = external_call["poll", Int32](descriptor.unsafe_ptr(), UInt64(1), Int32(0))
         if result >= 0:

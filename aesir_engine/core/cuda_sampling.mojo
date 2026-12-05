@@ -6,8 +6,8 @@ chosen token leaves the device. This favors auditable correctness over sorting
 or throughput optimizations. No external inference/sampling runtime is used.
 """
 from max.gpu.host import DeviceContext, DeviceBuffer
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.math import exp, isfinite
 from std.memory import bitcast
 from core.gemma4_kernels import Floats, Integers, argmax_kernel

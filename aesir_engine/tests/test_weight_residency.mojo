@@ -57,7 +57,7 @@ def _make_pattern_file(size_bytes: Int) raises -> String:
         offset += wrote
     if external_call["close", Int32](fd) != 0:
         raise Error("failed to close residency fixture file")
-    return String(unsafe_from_utf8_ptr=template.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=template.unsafe_ptr().bitcast[UInt8](), length=len(template) - 1))
 
 
 def _unlink(path: String):

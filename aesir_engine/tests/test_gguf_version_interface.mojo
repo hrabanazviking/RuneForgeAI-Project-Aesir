@@ -46,7 +46,7 @@ def write_header(
         offset += wrote
     if external_call["close", Int32](fd) != 0:
         raise Error("failed to close GGUF version fixture")
-    return String(unsafe_from_utf8_ptr=template.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=template.unsafe_ptr().bitcast[UInt8](), length=len(template) - 1))
 
 
 def unlink_path(path: String):

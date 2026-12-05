@@ -34,7 +34,7 @@
 # gate; on a host with no HIP device the launchers raise, and the
 # tests assert that fail-closed behaviour as honest-absent.
 from max.gpu.host import DeviceContext
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.memory import Pointer
 
 

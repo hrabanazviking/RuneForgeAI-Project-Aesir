@@ -122,7 +122,7 @@ docs/janas/J083_DRAFT_CONFIG_SURFACE.md.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.cross_model_pairing import (
     ModelSide,
@@ -571,7 +571,7 @@ def scan_draft_args(args: List[String]) raises -> RawDraftInputs:
 def _draft_env_value(name: String) -> Tuple[Bool, String]:
     """One environment variable: (is_set, value), in
     learned_file's shape with a path-sized value bound."""
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

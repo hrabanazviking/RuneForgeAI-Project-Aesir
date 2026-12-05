@@ -83,7 +83,7 @@ nothing else.
 from std.ffi import external_call
 from std.math import exp, sqrt
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.kv_account import (
     KV_ELEM_F16,
@@ -597,7 +597,7 @@ def scan_kv_args(args: List[String]) raises -> RawKvInputs:
 
 
 def _kv_env_str(name: String) -> Tuple[Bool, String]:
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

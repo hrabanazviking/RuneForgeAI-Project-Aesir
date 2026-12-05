@@ -84,7 +84,7 @@ def _json_escape_tool_text(text: String) raises -> String:
         else:
             output.append(Int8(byte))
     output.append(0)
-    var result = String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
     _ = output
     return result
 
@@ -206,7 +206,7 @@ struct BoundedToolJSON:
             if len(output) > 16384:
                 raise Error("decoded tool JSON string exceeds 16384 bytes")
         output.append(0)
-        var result = String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+        var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
         _ = output
         return result
 

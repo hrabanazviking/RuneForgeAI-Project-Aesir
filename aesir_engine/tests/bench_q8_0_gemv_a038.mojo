@@ -15,7 +15,7 @@ from core.compute import _gemm_q8_0_range, _gemm_q8_0_gemv_range
 
 
 def monotonic_ns() raises -> Int:
-    var ts = InlineArray[Int64, 2](fill=0)
+    var ts = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
         raise Error("A038 clock")
     return Int(ts[0]) * 1000000000 + Int(ts[1])

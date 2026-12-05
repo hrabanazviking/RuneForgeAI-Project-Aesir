@@ -46,7 +46,7 @@ def candidate[kind: Int,batch: Int,tile_rows: Int,tile_columns: Int,turing: Bool
 
 
 def seconds() raises -> Float64:
-    var stamp = InlineArray[Int64, 2](fill=0)
+    var stamp = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), stamp.unsafe_ptr()) != 0:
         raise Error("Matrix timing clock failed")
     return Float64(stamp[0]) + Float64(stamp[1]) / 1000000000.0

@@ -1,5 +1,5 @@
 """Linux x86-64 bounded loopback transport; no inference or compatibility routing."""
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from std.memory import Pointer
 from core.generation_control import monotonic_milliseconds
@@ -43,7 +43,7 @@ def wait_io(fd: Int32, events: Int, deadline: Int, cancel_fd: Int) raises:
         var left = 1000 if deadline == 0 else deadline - monotonic_milliseconds()
         if left <= 0:
             raise Error("Service I/O deadline exceeded")
-        var descriptors = InlineArray[UInt64, 2](fill=0)
+        var descriptors = Array[UInt64, 2](fill=0)
         descriptors[0] = UInt64(UInt32(fd)) | (UInt64(events) << 32)
         descriptors[1] = UInt64(UInt32(cancel_fd)) | (UInt64(1) << 32)
         var ready = external_call["poll", Int32](descriptors.unsafe_ptr(), UInt64(2), Int32(min(left, 1000)))
@@ -64,7 +64,7 @@ def load_service_key(path: String) raises -> String:
     var path_bytes = c_path_bytes(path)
     var file = OwnedFD(external_call["open64", Int32](path_bytes.unsafe_ptr(), Int32(657408), Int32(0)))
     _ = path_bytes
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](file.fd, stat.unsafe_ptr()) != 0:
         raise Error("Cannot inspect service key file")
     var mode = stat[3] & 4294967295
@@ -73,7 +73,7 @@ def load_service_key(path: String) raises -> String:
         raise Error("API key must be an owner-only regular file owned by the current user")
     if stat[6] < 32 or stat[6] > 257:
         raise Error("API key must contain 32..256 ASCII token characters")
-    var buffer = InlineArray[Int8, 258](fill=0)
+    var buffer = Array[Int8, 258](fill=0)
     var length = 0
     while True:
         var count = external_call["read", Int](Int(file.fd), buffer.unsafe_ptr().unsafe_offset(length), 258 - length)
@@ -96,7 +96,7 @@ def load_service_key(path: String) raises -> String:
         if not ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or (byte >= 48 and byte <= 57) or byte == 45 or byte == 95):
             raise Error("API key must use letters, digits, hyphen or underscore")
     buffer[length] = 0
-    var result = String(unsafe_from_utf8_ptr=buffer.unsafe_ptr())
+    var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=buffer.unsafe_ptr().bitcast[UInt8](), length=len(buffer) - 1))
     _ = buffer
     return result
 
@@ -105,12 +105,12 @@ def listen_local(port: Int) raises -> OwnedFD:
     if port < 1024 or port > 65535:
         raise Error("Native service port must be in 1024..65535")
     var listener = OwnedFD(external_call["socket", Int32](2, 526337, 0))
-    var address = InlineArray[UInt16, 8](fill=0)
+    var address = Array[UInt16, 8](fill=0)
     address[0] = 2
     address[1] = UInt16((port >> 8) | ((port & 255) << 8))
     address[2] = 127
     address[3] = 256  # network bytes 127.0.0.1, never INADDR_ANY
-    var reuse = InlineArray[Int32, 1](fill=1)
+    var reuse = Array[Int32, 1](fill=1)
     if external_call["setsockopt", Int32](listener.fd, Int32(1), Int32(2), reuse.unsafe_ptr().unsafe_bitcast[Int8](), 4) != 0:
         raise Error("Cannot configure service listener")
     if external_call["bind", Int32](listener.fd, address.unsafe_ptr().unsafe_bitcast[Int8](), 16) != 0:
@@ -133,7 +133,7 @@ def accept_local(listener: Int32, cancel_fd: Int) raises -> OwnedFD:
 
 def accept_local_ready(listener: Int32) raises -> Int32:
     """Nonblocking admission probe; -1 means no pending connection."""
-    var descriptors = InlineArray[UInt64, 1](fill=0)
+    var descriptors = Array[UInt64, 1](fill=0)
     descriptors[0] = UInt64(UInt32(listener)) | (UInt64(1) << 32)
     var ready = external_call["poll", Int32](descriptors.unsafe_ptr(), UInt64(1), Int32(0))
     if ready < 0:
@@ -152,20 +152,20 @@ def accept_local_ready(listener: Int32) raises -> Int32:
 
 def client_disconnected(fd: Int32) -> Bool:
     """Peek without consuming request bytes; stale queued peers lose their slot."""
-    var descriptors = InlineArray[UInt64, 1](fill=0)
+    var descriptors = Array[UInt64, 1](fill=0)
     descriptors[0] = UInt64(UInt32(fd)) | (UInt64(8193) << 32)
     var ready = external_call["poll", Int32](descriptors.unsafe_ptr(), UInt64(1), Int32(0))
     if ready > 0 and (descriptors[0] >> 48) & UInt64(8248) != 0:
         # POLLRDHUP/POLLHUP/POLLERR/POLLNVAL detect FIN even with unread bytes.
         return True
-    var byte = InlineArray[Int8, 1](fill=0)
+    var byte = Array[Int8, 1](fill=0)
     var count = external_call["recv", Int64](fd, byte.unsafe_ptr(), Int(1), 66)
     return count == 0 or (count < 0 and io_errno() != 4 and io_errno() != 11)
 
 
 def discard_available_input(fd: Int32):
     """Consume already-arrived request bytes before an early busy close."""
-    var bytes = InlineArray[Int8, 4096](fill=0)
+    var bytes = Array[Int8, 4096](fill=0)
     var discarded = 0
     while discarded < 139264:
         var count = external_call["recv", Int64](fd, bytes.unsafe_ptr(), Int(4096), 64)
@@ -178,7 +178,7 @@ def receive_head(fd: Int32, deadline: Int, cancel_fd: Int) raises -> String:
     # One-byte reads avoid accidentally consuming a body before authentication.
     # Headers are capped at 8 KiB and local service concurrency is one.
     var bytes = List[Int8]()
-    var byte = InlineArray[Int8, 1](fill=0)
+    var byte = Array[Int8, 1](fill=0)
     while len(bytes) < 8192:
         wait_io(fd, 1, deadline, cancel_fd)
         var count = external_call["recv", Int64](fd, byte.unsafe_ptr(), Int(1), 0)
@@ -192,7 +192,7 @@ def receive_head(fd: Int32, deadline: Int, cancel_fd: Int) raises -> String:
         var size = len(bytes)
         if size >= 4 and bytes[size - 4] == 13 and bytes[size - 3] == 10 and bytes[size - 2] == 13 and bytes[size - 1] == 10:
             bytes.append(0)
-            var result = String(unsafe_from_utf8_ptr=bytes.unsafe_ptr())
+            var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=bytes.unsafe_ptr().bitcast[UInt8](), length=len(bytes) - 1))
             _ = bytes
             return result
     raise Error("HTTP headers exceed 8 KiB")
@@ -216,7 +216,7 @@ def receive_body(fd: Int32, length: Int, deadline: Int, cancel_fd: Int) raises -
     for i in range(length):
         if bytes[i] == 0:
             raise Error("NUL in HTTP body")
-    var result = String(unsafe_from_utf8_ptr=bytes.unsafe_ptr())
+    var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=bytes.unsafe_ptr().bitcast[UInt8](), length=len(bytes) - 1))
     _ = bytes
     return result
 

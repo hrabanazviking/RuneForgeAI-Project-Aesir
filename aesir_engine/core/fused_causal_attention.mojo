@@ -1,6 +1,6 @@
 """Opt-in strict3B shared-score GQA; original arithmetic, no global scratch."""
-from std.gpu import block_idx, thread_idx
-from std.gpu.primitives import warp
+from max.gpu import block_idx, thread_idx
+from max.gpu.primitives import warp
 from std.memory import stack_allocation, AddressSpace
 from std.math import exp, max, sqrt
 from max.gpu import barrier

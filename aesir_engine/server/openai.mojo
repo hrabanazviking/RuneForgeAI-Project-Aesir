@@ -7,7 +7,7 @@ from core.sampling_config import NativeSamplingConfig
 from core.native_hardware import bounded_decimal
 from core.sampling_options import with_sampling_option
 from core.tool_use import validate_gemma_zero_arg_tool
-from std.collections import InlineArray
+
 from std.ffi import external_call
 
 
@@ -310,7 +310,7 @@ struct OpenAIRequest:
 
 
 def openai_created_unix() raises -> Int:
-    var timestamp = InlineArray[Int64, 1](fill=0)
+    var timestamp = Array[Int64, 1](fill=0)
     var observed = external_call["time", Int64](timestamp.unsafe_ptr())
     if observed <= 0 or observed > 9223372036854775807:
         raise Error("Cannot observe OpenAI response wall clock")

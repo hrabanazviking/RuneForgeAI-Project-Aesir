@@ -11,8 +11,8 @@ those 16 values once per sub-block across the warp (lanes 0..15 each
 compute exactly one entry, using the IDENTICAL FP32 expression, in
 the identical order, as core.packed_quantization.packed_block_group)
 and every lane then fetches its entry with a warp shuffle indexed by
-its own nibble. No table is stored in a stack/InlineArray (the IQ
-InlineArray liveness hazard): the table lives in warp registers for
+its own nibble. No table is stored in a stack/Array (the IQ
+Array liveness hazard): the table lives in warp registers for
 the duration of one sub-block, and the persistent load-time form
 (the heap-allocated global LUT, lut_block_matvec_kernel_heap) is
 benched beside it in bench/lut_dequant.
@@ -34,8 +34,8 @@ tensor's bytes for the same values; the coefficient is the LUT's
 degenerate exact form for this kind (named row L1-Q6K-COEF).
 """
 from std.memory import Pointer, bitcast
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.sys import inlined_assembly
 from core.packed_quantization import Bytes, packed_block_group
 

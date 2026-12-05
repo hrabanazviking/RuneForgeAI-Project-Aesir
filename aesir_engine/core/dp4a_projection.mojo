@@ -13,8 +13,8 @@ Q6_K codes are centred (q - 32) before packing, so no affine term.
 Accumulation across sub-blocks is FP32, warp-summed as in the FP kernel.
 """
 from std.memory import Pointer, bitcast
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.sys import inlined_assembly
 from core.packed_quantization import Bytes
 
@@ -175,7 +175,7 @@ def rotate_activation_kernel(
     var blk = Int(global_idx.x)
     if blk < Int(columns_arg) // 32:
         var base = Int(src_arg) + blk * 32
-        var v = InlineArray[Float32, 32](fill=Float32(0))
+        var v = Array[Float32, 32](fill=Float32(0))
         for i in range(32):
             v[i] = a.unsafe_load(base + i) * rot_sign(blk * 32 + i, salt_arg)
         var hh = 1
@@ -221,7 +221,7 @@ def dequant_fp_kernel[kind: Int](
             var hi = load32le(w, p + 128 + (j0 // 128) * 32 + eo)
             var shift = Int32(4 * (((j0 % 128) // 32) // 2))
             var hshift = Int32(2 * ((j0 % 128) // 32))
-            var qs = InlineArray[Int32, 4](fill=0)
+            var qs = Array[Int32, 4](fill=0)
             qs[0] = ((lo >> shift) & 15) | (((hi >> hshift) & 3) << 4)
             qs[1] = ((lo >> Int32(8 + shift)) & 15) | (((hi >> Int32(8 + hshift)) & 3) << 4)
             qs[2] = ((lo >> Int32(16 + shift)) & 15) | (((hi >> Int32(16 + hshift)) & 3) << 4)
@@ -233,7 +233,7 @@ def dequant_fp_kernel[kind: Int](
             var qs_off = p + (16 if kind == 12 else 48)
             var word = Int32(w.unsafe_offset(qs_off + (j0 // 64) * 32 + eo).unsafe_bitcast[UInt32]().unsafe_load())
             var shift = Int32(4 * ((j0 // 32) % 2))
-            var qs = InlineArray[Int32, 4](fill=0)
+            var qs = Array[Int32, 4](fill=0)
             qs[0] = (word >> shift) & 15
             qs[1] = (word >> Int32(8 + shift)) & 15
             qs[2] = (word >> Int32(16 + shift)) & 15
@@ -268,7 +268,7 @@ def rotate_quantize_w_kernel(
         var row = idx // chunks
         var chunk = idx % chunks
         var base = row * columns + chunk * 32
-        var v = InlineArray[Float32, 32](fill=Float32(0))
+        var v = Array[Float32, 32](fill=Float32(0))
         for i in range(32):
             v[i] = f.unsafe_load(base + i) * rot_sign(chunk * 32 + i, salt_arg)
         var hh = 1

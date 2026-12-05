@@ -44,7 +44,7 @@
 # violations raise before any device work.
 
 from max.gpu.host import DeviceContext
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.memory import Pointer
 from std.ffi import external_call
 from core.mojo_gpu_target import MojoNative

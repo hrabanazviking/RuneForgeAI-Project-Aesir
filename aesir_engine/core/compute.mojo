@@ -207,8 +207,8 @@ def _dequantize_ggml_k_simd(
         else:
             var d = data.unsafe_offset(p).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
             var dmin = data.unsafe_offset(p + 2).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
-            var svals = InlineArray[Float32, 8](uninitialized=True)
-            var mvals = InlineArray[Float32, 8](uninitialized=True)
+            var svals = Array[Float32, 8](uninitialized=True)
+            var mvals = Array[Float32, 8](uninitialized=True)
             for g in range(8):
                 var scale: Int
                 var minimum: Int
@@ -1434,14 +1434,14 @@ def _gemm_k_fast_range(
     )
     var blocks_per_row = a_cols // 256
     var block_bytes = 144 if kind == 12 else 210 if kind == 14 else 176 if kind == 13 else 110 if kind == 11 else 84
-    var scratch = InlineArray[Float32, 256](uninitialized=True)
+    var scratch = Array[Float32, 256](uninitialized=True)
     var sp = scratch.unsafe_ptr()
     var row_start = 0
     while row_start < a_rows:
         var rows_here = a_rows - row_start
         if rows_here > 256:
             rows_here = 256
-        var acc = InlineArray[Float32, 256](fill=Float32(0.0))
+        var acc = Array[Float32, 256](fill=Float32(0.0))
         for output in range(out_lo, out_hi):
             for r in range(rows_here):
                 acc[r] = Float32(0.0)
@@ -1452,8 +1452,8 @@ def _gemm_k_fast_range(
                     # then 128 nibble bytes for 256 values in 8 sub-blocks.
                     var d = weights.unsafe_offset(p).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
                     var dmin = weights.unsafe_offset(p + 2).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
-                    var coef_a = InlineArray[Float32, 8](uninitialized=True)
-                    var coef_b = InlineArray[Float32, 8](uninitialized=True)
+                    var coef_a = Array[Float32, 8](uninitialized=True)
+                    var coef_b = Array[Float32, 8](uninitialized=True)
                     for g in range(8):
                         var scale: Int
                         var minimum: Int
@@ -1481,8 +1481,8 @@ def _gemm_k_fast_range(
                     # element g*32+lane), nibble quants at p+48.
                     var d = weights.unsafe_offset(p).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
                     var dmin = weights.unsafe_offset(p + 2).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
-                    var coef_a = InlineArray[Float32, 8](uninitialized=True)
-                    var coef_b = InlineArray[Float32, 8](uninitialized=True)
+                    var coef_a = Array[Float32, 8](uninitialized=True)
+                    var coef_b = Array[Float32, 8](uninitialized=True)
                     for g in range(8):
                         var scale: Int
                         var minimum: Int
@@ -1555,7 +1555,7 @@ def _gemm_k_fast_range(
                     var ab1 = Int(weights.unsafe_load(p + 105))
                     var ab2 = Int(weights.unsafe_load(p + 106))
                     var ab3 = Int(weights.unsafe_load(p + 107))
-                    var coef = InlineArray[Float32, 16](uninitialized=True)
+                    var coef = Array[Float32, 16](uninitialized=True)
                     coef[0] = d * Float32(((sb0 & 15) | (((ab0 >> 0) & 3) << 4)) - 32)
                     coef[1] = d * Float32(((sb1 & 15) | (((ab1 >> 0) & 3) << 4)) - 32)
                     coef[2] = d * Float32(((sb2 & 15) | (((ab2 >> 0) & 3) << 4)) - 32)
@@ -1572,12 +1572,12 @@ def _gemm_k_fast_range(
                     coef[13] = d * Float32(((sb5 >> 4) | (((ab1 >> 6) & 3) << 4)) - 32)
                     coef[14] = d * Float32(((sb6 >> 4) | (((ab2 >> 6) & 3) << 4)) - 32)
                     coef[15] = d * Float32(((sb7 >> 4) | (((ab3 >> 6) & 3) << 4)) - 32)
-                    var qvs = InlineArray[SIMD[DType.uint8, 16], 4](uninitialized=True)
+                    var qvs = Array[SIMD[DType.uint8, 16], 4](uninitialized=True)
                     qvs[0] = weights.unsafe_load[width=16](p + 32)
                     qvs[1] = weights.unsafe_load[width=16](p + 48)
                     qvs[2] = weights.unsafe_load[width=16](p + 64)
                     qvs[3] = weights.unsafe_load[width=16](p + 80)
-                    var hvs = InlineArray[SIMD[DType.uint8, 16], 2](uninitialized=True)
+                    var hvs = Array[SIMD[DType.uint8, 16], 2](uninitialized=True)
                     hvs[0] = weights.unsafe_load[width=16](p)
                     hvs[1] = weights.unsafe_load[width=16](p + 16)
                     for c in range(16):
@@ -1733,11 +1733,11 @@ def _gemm_k_vnni_range(
     var block_bytes = 144 if kind == 12 else 210
     var nsub = 8 if kind == 12 else 16
     var sub_width = 256 // nsub
-    var codes = InlineArray[UInt8, 256](uninitialized=True)
+    var codes = Array[UInt8, 256](uninitialized=True)
     var cp8 = codes.unsafe_ptr()
-    var partials = InlineArray[Int32, 64](uninitialized=True)
+    var partials = Array[Int32, 64](uninitialized=True)
     var pp = partials.unsafe_ptr()
-    var f32s = InlineArray[Float32, 256](uninitialized=True)
+    var f32s = Array[Float32, 256](uninitialized=True)
     var fp = f32s.unsafe_ptr()
     var row_start = 0
     while row_start < a_rows:
@@ -1792,14 +1792,14 @@ def _gemm_k_vnni_range(
                         (r * blocks_per_row + sb) * nsub + g, s
                     )
         # Phase 2: outputs x super-blocks with integer dots.
-        var acc = InlineArray[Float32, 32](fill=Float32(0.0))
+        var acc = Array[Float32, 32](fill=Float32(0.0))
         for output in range(out_lo, out_hi):
             for r in range(rows_here):
                 acc[r] = Float32(0.0)
             for sb in range(blocks_per_row):
                 var p = (output * blocks_per_row + sb) * block_bytes
-                var coef_a = InlineArray[Float32, 16](uninitialized=True)
-                var coef_b = InlineArray[Float32, 16](uninitialized=True)
+                var coef_a = Array[Float32, 16](uninitialized=True)
+                var coef_b = Array[Float32, 16](uninitialized=True)
                 if kind == 12:
                     var d = weights.unsafe_offset(p).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
                     var dmin = weights.unsafe_offset(p + 2).unsafe_bitcast[Scalar[f16]]().unsafe_load().cast[f32]()
@@ -1936,7 +1936,7 @@ def _gemm_k_fast(
     """
     # Heap context: the slot array's address crosses into worker
     # threads, so it must have a stable address for the whole call
-    # (a stack InlineArray's address is not reliable once this frame
+    # (a stack Array's address is not reliable once this frame
     # is inlined into its callers).
     var cp = alloc[Int64](9)
     cp.unsafe_store(0, Int64(Int(A.data)))
@@ -1960,7 +1960,7 @@ def iq_grid_alloc(kind: Int) -> Pointer[UInt16, MutUntrackedOrigin]:
     """Allocate a 2048-entry heap buffer and materialize the IQ grid
     for kind into it; the caller frees it with unsafe_free().
 
-    The grid must NOT live in a stack InlineArray in the GEMM range
+    The grid must NOT live in a stack Array in the GEMM range
     body: that buffer is written through one pointer form and read
     through an origin-cast pointer, and this toolchain's liveness
     analysis loses track of it — the stack slot is reused while the
@@ -2011,7 +2011,7 @@ def _gemm_iq_fast_range(
     )
     var blocks_per_row = a_cols // 256
     var block_bytes = iq_block_bytes(kind)
-    # The grid MUST live on the heap, not in a stack InlineArray:
+    # The grid MUST live on the heap, not in a stack Array:
     # materializing it with the width-2048 store into a stack buffer
     # in this frame is layout-sensitive — in builds where unrelated
     # code (the Q8_0 fast GEMM) shifts codegen/inlining, the stack
@@ -2021,7 +2021,7 @@ def _gemm_iq_fast_range(
     # source in other builds happens to work. Heap allocation is
     # frame-layout independent. See iq-worker REPORT.md phase 3.
     var grid_ptr = iq_grid_alloc(kind)
-    var scratch = InlineArray[Float32, 256](uninitialized=True)
+    var scratch = Array[Float32, 256](uninitialized=True)
     var sp = scratch.unsafe_ptr()
     var sp_t = sp.unsafe_origin_cast[MutUntrackedOrigin]()
     var row_start = 0
@@ -2029,7 +2029,7 @@ def _gemm_iq_fast_range(
         var rows_here = a_rows - row_start
         if rows_here > 256:
             rows_here = 256
-        var acc = InlineArray[Float32, 256](fill=Float32(0.0))
+        var acc = Array[Float32, 256](fill=Float32(0.0))
         for output in range(out_lo, out_hi):
             for r in range(rows_here):
                 acc[r] = Float32(0.0)
@@ -2489,7 +2489,7 @@ def _gemm_tq_fast_range(
     )
     var blocks_per_row = a_cols // 256
     var block_bytes = tq_block_bytes(kind)
-    var scratch = InlineArray[Float32, 256](uninitialized=True)
+    var scratch = Array[Float32, 256](uninitialized=True)
     var sp = scratch.unsafe_ptr()
     var sp_t = sp.unsafe_origin_cast[MutUntrackedOrigin]()
     var row_start = 0
@@ -2497,7 +2497,7 @@ def _gemm_tq_fast_range(
         var rows_here = a_rows - row_start
         if rows_here > 256:
             rows_here = 256
-        var acc = InlineArray[Float32, 256](fill=Float32(0.0))
+        var acc = Array[Float32, 256](fill=Float32(0.0))
         for output in range(out_lo, out_hi):
             for r in range(rows_here):
                 acc[r] = Float32(0.0)

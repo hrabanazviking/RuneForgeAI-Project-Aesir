@@ -177,7 +177,7 @@ integration. See docs/janas/J044_LEARNED_FILE.md.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.device_inventory import CpuFacts, GpuFacts
 from core.observation_integer import bounded_decimal
@@ -1416,7 +1416,7 @@ def lookup_learned(
 def _learned_env_value(name: String) -> Tuple[Bool, String]:
     """Read one environment variable: (is_set, value), in
     placement_options' shape with a path-sized value bound."""
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))
@@ -1471,7 +1471,7 @@ def learned_file_path() -> String:
 def learned_now_seconds() raises -> Int64:
     """Realtime unix seconds (state_vault's clock read) -- the
     measured-at stamp a host files with store_learned_entry."""
-    var timestamp = InlineArray[Int64, 2](fill=0)
+    var timestamp = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(0), timestamp.unsafe_ptr()) != 0:
         raise Error("LearnedFile: cannot observe the realtime clock")
     if timestamp[0] <= 0:
@@ -1612,7 +1612,7 @@ def _learned_read(path: String) raises -> Tuple[Int, String]:
         if errno_ptr.unsafe_load() == 2:
             return (1, String(""))
         return (2, String("the learned file could not be opened"))
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         return (2, String("the learned file could not be inspected"))

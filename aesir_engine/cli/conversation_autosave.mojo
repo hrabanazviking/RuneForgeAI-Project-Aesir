@@ -2,7 +2,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 from core.observation_integer import bounded_decimal
 from core.text_admission import admit_text_bytes
 from cli.conversation import (
@@ -76,7 +76,7 @@ def _autosave_read_optional(root_fd: Int32, name: String) raises -> String:
         if errno_pointer.unsafe_load() == 2:
             return ""
         raise Error("Unable to open autosave control record: " + name)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("Unable to inspect autosave control record")
@@ -255,7 +255,7 @@ struct ConversationAutosave:
         self.directory_fd = external_call["open64", Int32](encoded.unsafe_ptr(), Int32(720896), Int32(0))
         if self.directory_fd < 0:
             raise Error("Autosave directory must already exist and must not be a symlink")
-        var stat = InlineArray[UInt64, 18](fill=0)
+        var stat = Array[UInt64, 18](fill=0)
         if external_call["fstat", Int32](self.directory_fd, stat.unsafe_ptr()) != 0:
             _ = external_call["close", Int32](self.directory_fd)
             self.directory_fd = -1

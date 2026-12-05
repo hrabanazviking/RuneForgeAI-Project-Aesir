@@ -242,7 +242,7 @@ def test_corpus_ingestion() raises:
     malformed_bytes.append(Byte(0xE2))
     malformed_bytes.append(Byte(0x82))
     malformed_bytes.append(Byte(0))
-    var malformed_text = String(unsafe_from_utf8_ptr=malformed_bytes.unsafe_ptr())
+    var malformed_text = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=malformed_bytes.unsafe_ptr().bitcast[UInt8](), length=len(malformed_bytes) - 1))
     var malformed_rejected = False
     try:
         _ = chunk_text(malformed_text, 4, 1)

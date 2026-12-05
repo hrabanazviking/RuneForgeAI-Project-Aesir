@@ -36,7 +36,7 @@ struct NPUGate:
         elif val != NPUBackendType.HAILO_10:
             return None
 
-        var path_buf = InlineArray[Int8, 128](fill=0)
+        var path_buf = Array[Int8, 128](fill=0)
         var l_bytes = lib_name.as_bytes()
         if len(l_bytes) >= 128:
             return None
@@ -52,7 +52,7 @@ struct NPUGate:
     @staticmethod
     def is_hailo_pi5_device_present() -> Bool:
         """Checks if Hailo-10 NPU hardware device node /dev/hailo0 exists on Raspberry Pi 5."""
-        var path_buf = InlineArray[Int8, 16](fill=0)
+        var path_buf = Array[Int8, 16](fill=0)
         var path = String("/dev/hailo0")
         var bytes = path.as_bytes()
         for i in range(len(bytes)):

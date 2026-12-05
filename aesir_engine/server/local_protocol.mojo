@@ -175,7 +175,7 @@ struct FlatJSON:
             else:
                 raise Error("Invalid JSON string escape")
         output.append(0)
-        var result = String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+        var result = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
         _ = output
         return result
 

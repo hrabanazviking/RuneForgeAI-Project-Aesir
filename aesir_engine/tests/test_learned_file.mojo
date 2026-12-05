@@ -18,7 +18,7 @@ persistence mechanics, not any device's merit.
 """
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.device_inventory import CpuFacts, GpuFacts
 from core.learned_file import (
@@ -86,7 +86,7 @@ def expect_contains(text: String, needle: String, what: String) raises:
 
 
 def _env_value(name: String) -> Tuple[Bool, String]:
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

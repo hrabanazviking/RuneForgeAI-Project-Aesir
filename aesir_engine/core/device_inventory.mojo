@@ -60,7 +60,7 @@ execution is core/posix_process.mojo's argv-only runner.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.native_diagnostics import human_bytes
 from core.observation_integer import bounded_decimal
@@ -470,7 +470,7 @@ def require_device_present(inv: DeviceInventory, kind: String) raises:
 
 def _env_value(name: String) -> Tuple[Bool, String]:
     """Read one environment variable (placement_options' shape)."""
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

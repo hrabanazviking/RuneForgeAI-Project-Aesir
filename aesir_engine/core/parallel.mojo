@@ -33,10 +33,10 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
 
 
-alias RangeFn = def(Int64, Int64, Int64) thin -> None
+
+comptime RangeFn = def(Int64, Int64, Int64) thin -> None
 
 comptime PAR_DEFAULT_MIN_WORK: Int64 = 1048576  # 2^20 multiply-accumulates
 
@@ -47,7 +47,7 @@ def _env_int(name: String, default: Int) -> Int:
     Returns `default` when the variable is unset, empty, or contains
     anything but digits (a leading '-' or '+' is invalid, not a sign).
     """
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return default

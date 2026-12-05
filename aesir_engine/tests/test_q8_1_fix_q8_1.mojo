@@ -108,7 +108,7 @@ def make_q8_1_file() raises -> String:
         offset += wrote
     if external_call["close", Int32](fd) != 0:
         raise Error("failed to close Q8_1 fixture")
-    return String(unsafe_from_utf8_ptr=template.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=template.unsafe_ptr().bitcast[UInt8](), length=len(template) - 1))
 
 
 def unlink_path(path: String):

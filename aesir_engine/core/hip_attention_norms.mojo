@@ -30,7 +30,7 @@
 # device-execution evidence (law 6).
 
 from std.ffi import external_call
-from std.gpu import global_idx
+from max.gpu import global_idx
 from std.math import cos, exp, isinf, isnan, sin, sqrt
 from std.memory import Pointer
 from core.amd_gate import AMDGate

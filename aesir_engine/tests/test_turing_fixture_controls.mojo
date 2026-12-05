@@ -1,7 +1,7 @@
 """Owned real control aborts and complete post-reset vector collection."""
 from std.sys import argv
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from core.generation_control import monotonic_milliseconds
 from cli.interrupts import ChatInterrupts, consume_interrupts
 from tests.turing_prefill_fixture import TuringPrefillFixture, ignore_layer
@@ -144,8 +144,8 @@ def main() raises:
     if len(args) != 2 and len(args) != 3: raise Error("usage: test_turing_fixture_controls MODEL.gguf [STRATEGY]")
     var flag = Int(args[2]) if len(args) == 3 else 0
     if flag < 0 or flag > 5: raise Error("Control fixture strategy must be0/1/2/3/4/5")
-    var before = InlineArray[UInt64,16](fill=0)
-    var after = InlineArray[UInt64,16](fill=0)
+    var before = Array[UInt64,16](fill=0)
+    var after = Array[UInt64,16](fill=0)
     if external_call["pthread_sigmask",Int32](Int32(0),Int(0),Int(before.unsafe_ptr())) != 0:
         raise Error("Cannot observe original owner mask")
     exercise(args[1],flag,len(args)==3)

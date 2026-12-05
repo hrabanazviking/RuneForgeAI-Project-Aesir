@@ -12,7 +12,7 @@ from cli.modelfile import parse_int
 
 
 def seconds() raises -> Float64:
-    var stamp = InlineArray[Int64, 2](fill=0)
+    var stamp = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), stamp.unsafe_ptr()) != 0:
         raise Error("Cannot measure monotonic clock")
     return Float64(stamp[0]) + Float64(stamp[1]) / 1000000000.0

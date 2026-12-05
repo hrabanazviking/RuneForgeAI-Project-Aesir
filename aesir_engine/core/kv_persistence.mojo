@@ -216,7 +216,7 @@ raw-oracle grading, never llama-cli
 --single-turn).
 """
 
-from std.collections import InlineArray
+
 
 from core.kv_account import KV_ELEM_F16, kv_bytes_per_token
 from core.kv_int8 import Int8KVStore, kv8_bytes_per_token
@@ -489,7 +489,7 @@ def _get_u64(data: List[UInt8], offset: Int) raises -> Int:
 
 
 def _put_f32(mut out: List[UInt8], value: Float32):
-    var arr = InlineArray[Float32, 1](fill=value)
+    var arr = Array[Float32, 1](fill=value)
     var bp = arr.unsafe_ptr().unsafe_bitcast[UInt8]()
     for i in range(4):
         out.append(bp.unsafe_load(i))
@@ -498,7 +498,7 @@ def _put_f32(mut out: List[UInt8], value: Float32):
 def _get_f32(data: List[UInt8], offset: Int) raises -> Float32:
     if offset < 0 or offset + 4 > len(data):
         raise Error("KVPersistence: a scale lies outside the file")
-    var arr = InlineArray[UInt8, 4](fill=UInt8(0))
+    var arr = Array[UInt8, 4](fill=UInt8(0))
     for i in range(4):
         arr[i] = data[offset + i]
     return arr.unsafe_ptr().unsafe_bitcast[Float32]().unsafe_load(0)

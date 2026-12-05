@@ -146,4 +146,4 @@ def run_checked_argv(
         if byte == 0:
             raise Error("subprocess text output contains NUL")
     output.append(0)
-    return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))

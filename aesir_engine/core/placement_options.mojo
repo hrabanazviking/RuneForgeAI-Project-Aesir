@@ -80,7 +80,7 @@ docs/janas/J036_PLACEMENT_OPTIONS.md and roaded to J-038+.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 # Device codes. The names are Aesir's own device words, as used by
 # the tree's sessions and the J-003 census's value forms.
@@ -1008,7 +1008,7 @@ def _env_str(name: String) -> Tuple[Bool, String]:
     placement parser refuses empty values with the reason, which is
     the honest outcome for AESIR_PROMPT_ON= (stated, not silent).
     """
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

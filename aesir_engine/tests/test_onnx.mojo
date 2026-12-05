@@ -58,7 +58,7 @@ def _write_fixture_file(values: List[UInt8]) raises -> String:
         offset += wrote
     if external_call["close", Int32](fd) != 0:
         raise Error("failed to close ONNX test fixture")
-    return String(unsafe_from_utf8_ptr=template.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=template.unsafe_ptr().bitcast[UInt8](), length=len(template) - 1))
 
 
 def test_onnx_seer_header_validation() raises:

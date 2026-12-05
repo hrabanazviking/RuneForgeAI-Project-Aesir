@@ -6,8 +6,8 @@ compiler in small register tiles. Avoid retaining a whole vector per lane,
 which increases register pressure. The second pass uses the same small tiles.
 Original runtime-width normalization remains the fallback/reference.
 """
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.math import sqrt
 from core.packed_quantization import Bytes
 from core.packed_projection import ProjectionFloats

@@ -72,4 +72,4 @@ def admit_text_bytes(
     for byte in source:
         terminated.append(byte)
     terminated.append(0)
-    return String(unsafe_from_utf8_ptr=terminated.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=terminated.unsafe_ptr().bitcast[UInt8](), length=len(terminated) - 1))

@@ -3,7 +3,7 @@
 from std.ffi import external_call
 from std.memory import Pointer
 from std.memory.alloc import alloc, Layout
-from std.collections import InlineArray
+
 
 from core.quantization_autotuner import QuantizedGEMMAutotuner
 
@@ -106,7 +106,7 @@ def _read_tuning_cache(path: String) raises -> String:
         if errno_pointer.unsafe_load() == 2:
             return String("")
         raise Error("unable to open quantization tuning cache")
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to inspect quantization tuning cache")
@@ -146,7 +146,7 @@ def _read_tuning_cache(path: String) raises -> String:
     if external_call["close", Int32](fd) != 0:
         raise Error("unable to close quantization tuning cache")
     content.append(0)
-    return String(unsafe_from_utf8_ptr=content.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=content.unsafe_ptr().bitcast[UInt8](), length=len(content) - 1))
 
 
 def _write_tuning_bytes(fd: Int32, content: String) raises:

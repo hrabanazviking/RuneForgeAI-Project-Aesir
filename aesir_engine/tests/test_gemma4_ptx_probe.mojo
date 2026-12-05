@@ -10,7 +10,7 @@ from core.gemma4_kernels import (
     softmax_kernel, attention_kernel, argmax_kernel,
 )
 from core.packed_quantization import Bytes
-from std.gpu import global_idx
+from max.gpu import global_idx
 
 
 def control_kernel(a: Floats, count_arg: Int64):

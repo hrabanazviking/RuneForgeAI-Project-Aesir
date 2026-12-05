@@ -149,7 +149,7 @@ struct AMDGate:
         name: String,
     ) -> Optional[Pointer[Int8, MutUntrackedOrigin]]:
         """dlopen one soname, or None when the loader cannot find it."""
-        var path = InlineArray[Int8, 32](fill=0)
+        var path = Array[Int8, 32](fill=0)
         var bytes = name.as_bytes()
         for i in range(len(bytes)):
             if i >= 31:

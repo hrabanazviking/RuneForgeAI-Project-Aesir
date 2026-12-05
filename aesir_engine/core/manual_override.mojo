@@ -136,7 +136,7 @@ integration. See docs/janas/J047_MANUAL_OVERRIDE.md.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.device_inventory import DeviceEntry, DeviceInventory
 from core.learned_file import LearnedEntry, LearnedPassChoice
@@ -347,7 +347,7 @@ def _mode_env_value(name: String) -> Tuple[Bool, String]:
     """Read one environment variable: (is_set, value), in
     placement_options' shape. An empty value counts as set --
     the mode parser refuses it with the reason."""
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return (False, String(""))

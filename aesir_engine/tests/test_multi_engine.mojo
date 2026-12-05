@@ -270,8 +270,8 @@ def test_posix_socket_server() raises:
     if not server.start():
         server.close()
         raise Error("BifrostGate start listening failed")
-    var observed_address = InlineArray[Int16, 8](fill=0)
-    var observed_size = InlineArray[Int32, 1](fill=16)
+    var observed_address = Array[Int16, 8](fill=0)
+    var observed_size = Array[Int32, 1](fill=16)
     var observed = external_call["getsockname", Int32](
         server.server_fd, observed_address.unsafe_ptr().unsafe_bitcast[Int8](),
         observed_size.unsafe_ptr(),

@@ -166,7 +166,7 @@ def test_hf_resume_completion_verification() raises:
     var fd = external_call["mkstemp", Int32](template.unsafe_ptr())
     if fd < 0:
         raise Error("Hugging Face test staging file creation failed")
-    var path = String(unsafe_from_utf8_ptr=template.unsafe_ptr())
+    var path = String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=template.unsafe_ptr().bitcast[UInt8](), length=len(template) - 1))
     try:
         # 64-byte pinned GGUF v3 artifact (downloader requires >= 24 bytes).
         var payload = List[Byte]()

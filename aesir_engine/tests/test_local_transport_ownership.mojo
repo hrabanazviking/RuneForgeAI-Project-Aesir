@@ -1,5 +1,5 @@
 """Descriptor ownership transfer and idempotent moved-from cleanup checks."""
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from core.generation_control import monotonic_milliseconds
 from server.local_transport import OwnedFD, listen_local, receive_head, receive_body
@@ -7,7 +7,7 @@ from server.local_transport import OwnedFD, listen_local, receive_head, receive_
 
 def test_owned_fd_transfer_release() raises:
     # A pipe gives us two uniquely owned descriptors without opening a listener.
-    var descriptors = InlineArray[Int32, 2](fill=-1)
+    var descriptors = Array[Int32, 2](fill=-1)
     if external_call["pipe2", Int32](descriptors.unsafe_ptr(), Int32(526336)) != 0:
         raise Error("Cannot create descriptor ownership fixture")
     var writer = OwnedFD(descriptors[1])
@@ -19,7 +19,7 @@ def test_owned_fd_transfer_release() raises:
     if writer.fd != -1 or moved.fd != raw:
         raise Error("Descriptor ownership transfer did not preserve one live owner")
     _ = writer
-    var byte = InlineArray[Int8, 1](fill=0)
+    var byte = Array[Int8, 1](fill=0)
     if external_call["read", Int64](Int64(reader.fd), byte.unsafe_ptr(), Int64(1)) != -1:
         raise Error("Moved-from destructor closed the transferred descriptor")
     _ = moved
@@ -58,7 +58,7 @@ def test_socket_admission_rejection() raises:
 
 
 def test_socketpair_request_transport() raises:
-    var descriptors = InlineArray[Int32, 2](fill=-1)
+    var descriptors = Array[Int32, 2](fill=-1)
     if external_call["socketpair", Int32](Int32(1), Int32(526337), Int32(0), descriptors.unsafe_ptr()) != 0:
         raise Error("Cannot create parser transport socketpair")
     var peer = OwnedFD(descriptors[0])
@@ -82,7 +82,7 @@ def test_socketpair_request_transport() raises:
 
 def test_request_transport_adversarial() raises:
     # Oversized head without a terminator must fail at the 8 KiB ceiling.
-    var head_pair = InlineArray[Int32, 2](fill=-1)
+    var head_pair = Array[Int32, 2](fill=-1)
     if external_call["socketpair", Int32](Int32(1), Int32(526337), Int32(0), head_pair.unsafe_ptr()) != 0:
         raise Error("Cannot create oversized-head fixture")
     var head_peer = OwnedFD(head_pair[0])
@@ -104,7 +104,7 @@ def test_request_transport_adversarial() raises:
     _ = head_peer
 
     # A short body must fail closed when its only peer closes.
-    var short_pair = InlineArray[Int32, 2](fill=-1)
+    var short_pair = Array[Int32, 2](fill=-1)
     if external_call["socketpair", Int32](Int32(1), Int32(526337), Int32(0), short_pair.unsafe_ptr()) != 0:
         raise Error("Cannot create short-body fixture")
     var short_peer = OwnedFD(short_pair[0])
@@ -124,12 +124,12 @@ def test_request_transport_adversarial() raises:
     _ = short_server
 
     # NUL-containing request bytes are not admitted into Mojo strings.
-    var nul_pair = InlineArray[Int32, 2](fill=-1)
+    var nul_pair = Array[Int32, 2](fill=-1)
     if external_call["socketpair", Int32](Int32(1), Int32(526337), Int32(0), nul_pair.unsafe_ptr()) != 0:
         raise Error("Cannot create NUL-body fixture")
     var nul_peer = OwnedFD(nul_pair[0])
     var nul_server = OwnedFD(nul_pair[1])
-    var raw = InlineArray[Int8, 4](fill=0)
+    var raw = Array[Int8, 4](fill=0)
     raw[0] = 123
     raw[1] = 0
     raw[2] = 125
@@ -146,7 +146,7 @@ def test_request_transport_adversarial() raises:
     _ = nul_server
     _ = nul_peer
 
-    var length_pair = InlineArray[Int32, 2](fill=-1)
+    var length_pair = Array[Int32, 2](fill=-1)
     if external_call["socketpair", Int32](Int32(1), Int32(526337), Int32(0), length_pair.unsafe_ptr()) != 0:
         raise Error("Cannot create oversized-length fixture")
     var length_server = OwnedFD(length_pair[1])

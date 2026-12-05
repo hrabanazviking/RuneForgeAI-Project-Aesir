@@ -5,7 +5,7 @@ the loud poison (NaN), not a silent wrong answer. Device-only; no model.
 """
 from std.math import isfinite
 from std.memory import Pointer
-from std.gpu import global_idx
+from max.gpu import global_idx
 from max.gpu.host import DeviceContext
 from core.packed_quantization import Bytes, packed_value
 from core.gemma4_kernels import element_kernel

@@ -134,7 +134,7 @@ docs/janas/J045_RETRIALS.md.
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 
 from core.device_inventory import CpuFacts, DeviceInventory
 from core.draft_placement import choose_draft_placement
@@ -795,7 +795,7 @@ def append_retrial_log(learned_path: String, outcome: RetrialOutcome) raises:
     # The log's writer is the one surface running the re-trial
     # (host contract); no concurrent-append interleave is
     # claimed.
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("Retrial: cannot inspect the retrial log")

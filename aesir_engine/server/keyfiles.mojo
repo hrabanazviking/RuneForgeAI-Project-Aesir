@@ -1,5 +1,5 @@
 """Native Linux random key creation with exclusive publication and private mode."""
-from std.collections import InlineArray
+
 from std.ffi import external_call
 from server.local_transport import OwnedFD, io_errno, c_path_bytes
 
@@ -33,7 +33,7 @@ struct TemporaryKey:
 def create_service_key(path: String) raises:
     _ = c_path_bytes(path)
     # Independent random bytes for the 256-bit key and temporary filename.
-    var random = InlineArray[UInt8, 48](fill=0)
+    var random = Array[UInt8, 48](fill=0)
     var offset = 0
     while offset < 48:
         var count = external_call["getrandom", Int](random.unsafe_ptr().unsafe_offset(offset), 48 - offset, UInt32(0))
@@ -43,7 +43,7 @@ def create_service_key(path: String) raises:
             raise Error("Cannot obtain operating-system randomness")
         offset += count
     var digits = String("0123456789abcdef")
-    var output = InlineArray[Int8, 65](fill=10)
+    var output = Array[Int8, 65](fill=10)
     for i in range(32):
         output[2 * i] = Int8(digits.as_bytes()[Int(random[i] >> 4)])
         output[2 * i + 1] = Int8(digits.as_bytes()[Int(random[i] & 15)])

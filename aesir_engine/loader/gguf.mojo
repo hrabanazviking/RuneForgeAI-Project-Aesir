@@ -751,7 +751,7 @@ struct GGUFSeer:
         if self.fd < 0:
             raise Error("Failed to open GGUF model: " + self.file_path)
 
-        # H041 (Mojo 1.1.0): InlineArray was removed from std.collections.
+        # H041 (Mojo 1.1.0): Array was removed from std.collections.
         # Same semantics via a raw 144-byte buffer (struct stat = 18 x UInt64).
         var stat = unsafe_alloc[UInt64](18)
         for si in range(18):

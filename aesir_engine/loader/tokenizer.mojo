@@ -742,7 +742,7 @@ struct RuneWeaver:
             for b in inv:
                 inv_i8.append(Int8(b))
             inv_i8.append(0)
-            return String(unsafe_from_utf8_ptr=inv_i8.unsafe_ptr())
+            return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=inv_i8.unsafe_ptr().bitcast[UInt8](), length=len(inv_i8) - 1))
 
         var raw = value.as_bytes()
         var n_bytes = len(raw)
@@ -772,7 +772,7 @@ struct RuneWeaver:
             i += 1
 
         out_bytes.append(0)
-        return String(unsafe_from_utf8_ptr=out_bytes.unsafe_ptr())
+        return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=out_bytes.unsafe_ptr().bitcast[UInt8](), length=len(out_bytes) - 1))
 
 
 def _bpe_inverted_bytes(value: String) -> List[UInt8]:
@@ -971,7 +971,7 @@ struct RuneStreamDecoder:
         if len(text_bytes) == 0:
             return String("")
         text_bytes.append(0)
-        return String(unsafe_from_utf8_ptr=text_bytes.unsafe_ptr())
+        return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=text_bytes.unsafe_ptr().bitcast[UInt8](), length=len(text_bytes) - 1))
 
     def flush(mut self) -> String:
         """Flushes all pending bytes at end of stream as String.
@@ -1015,4 +1015,4 @@ struct RuneStreamDecoder:
                 index += 1
         text_bytes.append(0)
         self.pending_bytes.clear()
-        return String(unsafe_from_utf8_ptr=text_bytes.unsafe_ptr())
+        return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=text_bytes.unsafe_ptr().bitcast[UInt8](), length=len(text_bytes) - 1))

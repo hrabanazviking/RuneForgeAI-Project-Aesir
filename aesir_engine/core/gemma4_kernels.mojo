@@ -4,8 +4,8 @@ Pointers are borrowed only by launches on the owning session's ordered stream.
 All offsets and extents must be validated by the loader/session before launch.
 """
 from std.memory import Pointer, bitcast
-from std.gpu import global_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx
+from max.gpu.primitives import warp
 from std.math import sqrt, exp, log, cos, sin, isfinite
 from core.packed_quantization import Bytes, packed_value
 @always_inline

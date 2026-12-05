@@ -10,7 +10,7 @@ from std.ffi import external_call
 
 
 def _env_int(name: String, default: Int) -> Int:
-    var buf = InlineArray[Int8, 32](fill=0)
+    var buf = Array[Int8, 32](fill=0)
     var bytes = name.as_bytes()
     if len(bytes) >= 32:
         return default

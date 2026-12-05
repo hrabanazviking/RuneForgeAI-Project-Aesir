@@ -1,6 +1,6 @@
 """Persistent native CUDA inference for admitted dense GQA GGUF profiles."""
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
-from std.gpu import global_idx
+from max.gpu import global_idx
 from loader.packed_gguf import PackedGGUF, PackedTensor
 from loader.llama3_tokenizer import Llama3Tokenizer
 from loader.tokenizer import RuneStreamDecoder

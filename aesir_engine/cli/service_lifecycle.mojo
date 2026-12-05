@@ -5,7 +5,7 @@ signal to a PID. Stop pins the process with pidfd, verifies its boot/start
 identity, and only then signals that pinned instance.
 """
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from std.memory import Pointer
 from aesir import bounded_decimal
 from cli.storage import _cstring, _ensure_store_root, _lock_store_root, validate_store_root
@@ -79,7 +79,7 @@ def _unhex(value: String) raises -> String:
             raise Error("invalid service record model encoding")
         output.append(Int8((hi << 4) | lo))
     output.append(0)
-    return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
 
 
 def _boot_id() raises -> String:
@@ -112,7 +112,7 @@ def _process_start(pid: Int32) raises -> String:
 
 
 def _checked_record_fd(fd: Int32) raises:
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         raise Error("cannot inspect service ownership record")
     var mode = stat[3] & 4294967295
@@ -132,7 +132,7 @@ def _open_record(store: String, create: Bool) raises -> Int32:
     if not create and external_call["access", Int32](root_bytes.unsafe_ptr(), 0) != 0:
         return -1
     var root_fd = _lock_store_root(root)
-    var root_stat = InlineArray[UInt64, 18](fill=0)
+    var root_stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](root_fd, root_stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](root_fd)
         raise Error("cannot identify model store for service ownership")
@@ -151,7 +151,7 @@ def _open_record(store: String, create: Bool) raises -> Int32:
     _ = external_call["close", Int32](temp_fd)
     if runtime_fd < 0:
         raise Error("cannot open private service runtime directory")
-    var runtime_stat = InlineArray[UInt64, 18](fill=0)
+    var runtime_stat = Array[UInt64, 18](fill=0)
     if (external_call["fstat", Int32](runtime_fd, runtime_stat.unsafe_ptr()) != 0 or
             runtime_stat[3] & 61440 != 16384 or runtime_stat[3] & 511 != 448 or
             runtime_stat[3] >> 32 != UInt64(external_call["geteuid", UInt32]())):
@@ -177,7 +177,7 @@ def _open_record(store: String, create: Bool) raises -> Int32:
 def _read_record(fd: Int32) raises -> String:
     if external_call["lseek", Int64](fd, Int64(0), Int32(0)) != 0:
         raise Error("cannot seek service ownership record")
-    var buffer = InlineArray[Int8, 4097](fill=0)
+    var buffer = Array[Int8, 4097](fill=0)
     var count = external_call["read", Int](Int(fd), buffer.unsafe_ptr(), Int(4097))
     if count <= 0 or count > 4096:
         raise Error("invalid service ownership record length")
@@ -185,7 +185,7 @@ def _read_record(fd: Int32) raises -> String:
         if buffer[i] == 0:
             raise Error("invalid service ownership record content")
     buffer[count] = 0
-    return String(unsafe_from_utf8_ptr=buffer.unsafe_ptr())
+    return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=buffer.unsafe_ptr().bitcast[UInt8](), length=len(buffer) - 1))
 
 
 def _parse_record(raw: String) raises -> ServiceSnapshot:

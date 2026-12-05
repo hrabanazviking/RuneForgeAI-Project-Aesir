@@ -8,7 +8,7 @@ from cli.cuda_chat import (
 )
 from core.sampling_config import NativeSamplingConfig
 from core.sampling_options import sampling_decimal
-from std.collections import InlineArray
+
 from std.ffi import external_call
 
 
@@ -28,7 +28,7 @@ def test_cuda_model_switch_syntax() raises:
 
     # Process-image handoff may inherit only an owner-held writable regular
     # transcript. In particular, a pipe must not become a trusted log sink.
-    var descriptors = InlineArray[Int32, 2](fill=-1)
+    var descriptors = Array[Int32, 2](fill=-1)
     if external_call["pipe2", Int32](descriptors.unsafe_ptr(), Int32(0)) != 0:
         raise Error("unable to create transcript descriptor test fixture")
     var descriptor_rejected = False

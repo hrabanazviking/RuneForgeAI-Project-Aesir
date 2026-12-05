@@ -2,7 +2,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 from core.observation_integer import bounded_decimal
 from core.text_admission import admit_text_bytes
 
@@ -322,7 +322,7 @@ def load_conversation(path: String) raises -> ConversationState:
     var fd = external_call["open64", Int32](encoded.unsafe_ptr(), Int32(657408), Int32(0))
     if fd < 0:
         raise Error("Cannot open conversation snapshot: " + path)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("Cannot inspect conversation snapshot")

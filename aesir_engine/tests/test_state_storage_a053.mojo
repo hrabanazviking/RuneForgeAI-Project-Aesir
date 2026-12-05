@@ -12,7 +12,7 @@ cannot silently fall back to tmpfs.
 """
 
 from std.ffi import external_call
-from std.collections import InlineArray
+
 from cli.conversation import (
     ConversationState,
     load_conversation,
@@ -49,7 +49,7 @@ def _z13_device(path: String) raises -> UInt64:
     )
     if fd < 0:
         raise Error("unable to open path for device check: " + path)
-    var stat = InlineArray[UInt64, 18](fill=0)
+    var stat = Array[UInt64, 18](fill=0)
     if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
         _ = external_call["close", Int32](fd)
         raise Error("unable to stat path for device check: " + path)

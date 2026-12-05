@@ -3,7 +3,7 @@
 
 from std.ffi import external_call
 from std.memory import Pointer
-from std.collections import InlineArray
+
 from core.mimir_well import MimirWell
 
 comptime MAX_ONNX_STRING_BYTES = 1024 * 1024
@@ -158,7 +158,7 @@ struct _ProtobufCursor:
             output.append(Int8(self.bytes.unsafe_load(self.position + index)))
         output.append(0)
         self.position = field_end
-        return String(unsafe_from_utf8_ptr=output.unsafe_ptr())
+        return String(unsafe_from_utf8=Span[UInt8](unsafe_ptr=output.unsafe_ptr().bitcast[UInt8](), length=len(output) - 1))
 
 struct ONNXModelSeer:
     """Parses bounded ONNX model metadata without claiming tensor execution."""
@@ -271,7 +271,7 @@ struct ONNXModelSeer:
         )
         if fd < 0:
             raise Error("Failed to safely open ONNX model: " + self.model_path)
-        var stat = InlineArray[UInt64, 18](fill=0)
+        var stat = Array[UInt64, 18](fill=0)
         if external_call["fstat", Int32](fd, stat.unsafe_ptr()) != 0:
             _ = external_call["close", Int32](fd)
             raise Error("Failed to inspect ONNX model")

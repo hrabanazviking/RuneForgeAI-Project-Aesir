@@ -5,9 +5,9 @@ own decoding; weights use F16 high plus F16 residual, inputs convert once to
 F16, and two MMA operations accumulate in F32. The fixed
 primitive budgets, not exact scalar parity, own acceptance. No device workspace.
 """
-from std.gpu import global_idx, block_idx, thread_idx
+from max.gpu import global_idx, block_idx, thread_idx
 from std.memory import stack_allocation, AddressSpace
-from std.collections import InlineArray
+
 from max.gpu import barrier
 from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceContext, DeviceBuffer
@@ -134,7 +134,7 @@ def staged_turing_kernel[kind: Int,batch: Int,tile_rows: Int,tile_columns: Int =
     var first_row = Int(block_idx.x)*tile_rows
     var rows = Int(rows_arg)
     var columns = Int(columns_arg)
-    var totals = InlineArray[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
+    var totals = Array[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
     for block in range(columns//256):
         comptime for section in range(256//tile_columns):
             # Coalesced original 32-column format decoding; every shared cell
@@ -225,9 +225,9 @@ def cached_header_turing_kernel[kind: Int,batch: Int,tile_rows: Int,tile_columns
     var first_row = Int(block_idx.x)*tile_rows
     var rows = Int(rows_arg)
     var columns = Int(columns_arg)
-    var totals = InlineArray[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
-    var header_d = InlineArray[Float32,16](fill=0)
-    var header_min = InlineArray[Float32,16](fill=0)
+    var totals = Array[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
+    var header_d = Array[Float32,16](fill=0)
+    var header_min = Array[Float32,16](fill=0)
     for block in range(columns//256):
         comptime if cache_headers:
             # Header identity is constant across this block's eight sections.
@@ -355,7 +355,7 @@ def large_row_turing_kernel[kind: Int,batch: Int,tile_rows: Int,tile_columns: In
     var first_row = Int(block_idx.x)*tile_rows
     var rows = Int(rows_arg)
     var columns = Int(columns_arg)
-    var totals = InlineArray[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
+    var totals = Array[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
     for block in range(columns//256):
         comptime for section in range(256//tile_columns):
             # Coalesced original 32-column format decoding; every shared cell
@@ -457,7 +457,7 @@ def narrow_turing_kernel[kind: Int,batch: Int,tile_rows: Int,tile_columns: Int =
     var first_row = Int(block_idx.x)*tile_rows
     var rows = Int(rows_arg)
     var columns = Int(columns_arg)
-    var totals = InlineArray[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
+    var totals = Array[SIMD[DType.float32,4],token_tiles](fill=SIMD[DType.float32,4](0))
     for block in range(columns//256):
         comptime for section in range(256//tile_columns):
             # Each half-group initializes exactly16 shared columns; all32 lanes

@@ -39,7 +39,7 @@ from core.compute import (
 
 
 def monotonic_ns() raises -> Int:
-    var ts = InlineArray[Int64, 2](fill=0)
+    var ts = Array[Int64, 2](fill=0)
     if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
         raise Error("A042 clock")
     return Int(ts[0]) * 1000000000 + Int(ts[1])

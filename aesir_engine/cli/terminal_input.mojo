@@ -1,6 +1,6 @@
 """Scoped Linux raw-mode lease for future native cursor editing."""
 
-from std.collections import InlineArray
+
 from std.ffi import external_call
 
 
@@ -12,17 +12,17 @@ def interactive_terminal_available() -> Bool:
 struct TerminalRawMode:
     """Owns one stdin termios transition; never used for redirected streams."""
 
-    var saved: InlineArray[UInt8, 64]
+    var saved: Array[UInt8, 64]
     var active: Bool
 
     def __init__(out self) raises:
-        self.saved = InlineArray[UInt8, 64](fill=0)
+        self.saved = Array[UInt8, 64](fill=0)
         self.active = False
         if not interactive_terminal_available():
             raise Error("Cursor editing requires interactive stdin and stdout")
         if external_call["tcgetattr", Int32](Int32(0), self.saved.unsafe_ptr()) != 0:
             raise Error("Cannot read terminal mode")
-        var raw = InlineArray[UInt8, 64](fill=0)
+        var raw = Array[UInt8, 64](fill=0)
         for index in range(64):
             raw[index] = self.saved[index]
         external_call["cfmakeraw", NoneType](raw.unsafe_ptr())
