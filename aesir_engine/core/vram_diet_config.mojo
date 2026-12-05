@@ -10,15 +10,19 @@ weights buffer is allocated compacted (file bytes minus the PLE
 span) and every later tensor's device offset is shifted at session
 construction; the per-token PLE gather is served from the host
 mapping with the device kernel's own packed_value arithmetic, so
-gathered values are bit-identical. Spec: on|off. Default OFF until the V-1 gate (ship commit flips it).
-see bench/vram_diet/RESULTS.md.
+gathered values are bit-identical. Spec: on|off. DEFAULT ON since the V-1 gate certified it
+(byte-identical greedy at 512/1024 and on a ~1.8k-token deep
+prompt, pack identical to Checkpoint 3, decode within noise,
+VRAM 3,502 -> 1,664 MiB); --vram-diet off is the escape hatch
+and restores the all-resident placement exactly. See
+bench/vram_diet/RESULTS.md.
 """
 
 
 struct VramDietConfig(Copyable, ImplicitlyCopyable):
     var enabled: Bool
 
-    def __init__(out self, enabled: Bool = False):
+    def __init__(out self, enabled: Bool = True):
         self.enabled = enabled
 
     def validate(self) raises:
