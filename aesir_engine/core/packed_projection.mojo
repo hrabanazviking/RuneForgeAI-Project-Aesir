@@ -4,7 +4,7 @@ The caller admits byte spans and requires columns divisible by 256. Each warp
 owns one output row. Lane/group accumulation follows the scalar reference, with
 the same final warp reduction and no additional device workspace.
 """
-from std.memory import Pointer
+from std.memory import Pointer, bitcast
 from std.gpu import global_idx
 from std.gpu.primitives import warp
 from core.packed_quantization import Bytes, packed_block_group
@@ -22,6 +22,11 @@ def block_matvec_kernel[kind: Int](
     var row = Int(global_idx.x) // 32
     var lane = Int(global_idx.x) % 32
     var columns = Int(columns_arg)
+    if columns % 256 != 0:
+        # Hardening L3: never silently truncate a non-%256 tail.
+        if row < Int(rows_arg) and lane == 0:
+            a.unsafe_store(Int(dst_arg) + row, bitcast[DType.float32](UInt32(0x7fc00000)))
+        return
     if row < Int(rows_arg):
         var total: Float32 = 0
         var first = Int(base_arg) + row * (columns // 256) * block_bytes
@@ -50,6 +55,11 @@ def four_matvec_kernel[kind: Int, nt: Int = 4](
     var row = Int(global_idx.x) // 32
     var lane = Int(global_idx.x) % 32
     var columns = Int(columns_arg)
+    if columns % 256 != 0:
+        if row < Int(rows_arg) and lane == 0:
+            comptime for token in range(nt):
+                a.unsafe_store(Int(dst_arg) + token * Int(stride_arg) + row, bitcast[DType.float32](UInt32(0x7fc00000)))
+        return
     if row < Int(rows_arg):
         var totals = InlineArray[Float32, nt](fill=0)
         var first = Int(base_arg) + row * (columns // 256) * block_bytes
