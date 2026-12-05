@@ -101,7 +101,11 @@ def packed_value(w: Bytes, base: Int, kind: Int, index: Int) -> Float32:
         var scale = w.unsafe_offset(p + 192).unsafe_bitcast[Int8]().unsafe_load(half * 8 + group * 2 + lane // 16)
         var d = w.unsafe_offset(p + 208).unsafe_bitcast[Float16]().unsafe_load().cast[DType.float32]()
         return d * Float32(scale) * Float32((low | (high << 4)) - 32)
-    # GGUF admission permits only kind 12 (Q4_K) or 13 (Q5_K) here.
+    # Hardening L1: only kind 12 (Q4_K) or 13 (Q5_K) may reach here.
+    # Any other kind is a loud refusal via poison NaN (surfaces through
+    # the sampler's non-finite-logit raise), never a silent Q5_K decode.
+    if kind != 12 and kind != 13:
+        return bitcast[DType.float32](UInt32(0x7fc00000))
     var block_bytes = 144 if kind == 12 else 176
     var p = base + block * block_bytes
     var d = w.unsafe_offset(p).unsafe_bitcast[Float16]().unsafe_load().cast[DType.float32]()
