@@ -78,6 +78,18 @@ def packed_value(w: Bytes, base: Int, kind: Int, index: Int) -> Float32:
     if kind == 30:
         var bits = w.unsafe_offset(base).unsafe_bitcast[UInt16]().unsafe_load(index)
         return bitcast[DType.float32](UInt32(bits) << 16)
+    if kind == 8:
+        # GGML Q8_0 (U1b): 32-value blocks of 34 bytes -- f16 scale d
+        # followed by 32 int8 quants; value = d * q. This branch was
+        # missing on the device path: Q8_0 weights fell through to the
+        # hardening L1 poison below, so a registry-admitted Q8_0 file
+        # (H2) loaded on CUDA but produced non-finite logits. The CPU
+        # readers (compute.mojo / loader quantization) always had it.
+        var block8 = index // 32
+        var p8 = base + block8 * 34
+        var d8 = w.unsafe_offset(p8).unsafe_bitcast[Float16]().unsafe_load().cast[DType.float32]()
+        var q8 = w.unsafe_offset(p8 + 2).unsafe_bitcast[Int8]().unsafe_load(index % 32)
+        return d8 * Float32(q8)
     var j = index % 256
     var block = index // 256
     if kind == 10:
