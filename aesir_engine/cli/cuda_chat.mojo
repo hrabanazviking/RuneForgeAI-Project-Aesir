@@ -1,7 +1,7 @@
 """Native CUDA chat orchestration and durable, exclusive transcript output."""
 from std.ffi import external_call
 from std.collections import InlineArray
-from aesir import Gemma4CUDASession, Llama3CUDASession, NativeModelPlan, choose_native_cuda_plan, NativeSamplingConfig, GenerationControl, bounded_decimal, monotonic_milliseconds, Dp4aConfig, dp4a_config_from_spec
+from aesir import Gemma4CUDASession, Llama3CUDASession, NativeModelPlan, choose_native_cuda_plan, NativeSamplingConfig, GenerationControl, bounded_decimal, monotonic_milliseconds, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec
 from cli.hardware import parse_device_index, parse_reserve_bytes
 from cli.sampling import with_sampling_option, sampling_option_name, sampling_decimal_text
 from cli.native_settings import resolve_native_settings, native_settings_json, load_native_config, native_config_sampling
@@ -380,6 +380,7 @@ def _dispatch_cuda_chat(
     var reserve_bytes = 268435456
     var sampling = NativeSamplingConfig()
     var dp4a = Dp4aConfig()
+    var mmvq = MmvqConfig()
     var timeout_ms = 0
     var tui = False
     var show_settings = False
@@ -447,6 +448,8 @@ def _dispatch_cuda_chat(
             startup.previous_model = value
         elif flag == "--dp4a":
             dp4a = dp4a_config_from_spec(value)
+        elif flag == "--mmvq":
+            mmvq = mmvq_config_from_spec(value)
         elif flag == "--autosave-dir":
             autosave_dir = value
         elif flag == "--autosave-retain":
@@ -563,7 +566,7 @@ def _dispatch_cuda_chat(
                 resolved.path, context_length, max_tokens, effective.system, prompts,
                 prompts_path != "", transcript, startup, device_index, reserve_bytes,
                 effective.sampling, interrupt_fd, timeout_ms, tui, resolved.digest,
-                resolved.requested, model_store, autosave_dir, autosave_retain, dp4a=dp4a,
+                resolved.requested, model_store, autosave_dir, autosave_retain, dp4a=dp4a, mmvq=mmvq,
             )
         blob_lease.release()
         if switch.target == "":
@@ -587,8 +590,9 @@ def run_gemma_chat(
     model_label: String, model_store: String,
     autosave_dir: String = String(""), autosave_retain: Int = 3,
     dp4a: Dp4aConfig = Dp4aConfig(),
+    mmvq: MmvqConfig = MmvqConfig(),
 ) raises -> ChatSwitchRequest:
-    var session = Gemma4CUDASession(model_path, context_length, device_index, reserve_bytes, sampling, True, 0, dp4a)
+    var session = Gemma4CUDASession(model_path, context_length, device_index, reserve_bytes, sampling, True, 0, dp4a, mmvq)
     session.configure_control(timeout_ms, interrupt_fd)
     var conversation_identity = known_digest
     if conversation_identity == "":

@@ -1,6 +1,6 @@
 """Native loopback HTTP orchestration over the serialized CUDA contract."""
 from std.ffi import external_call
-from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec,
+from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec,
                    NativeSamplingConfig, ControlledTextSession, GenerationControl,
                    choose_native_cuda_plan, bounded_decimal, monotonic_milliseconds,
                    llama3_memory_plan)
@@ -650,6 +650,7 @@ def dispatch_native_serve(args: List[String]) raises:
     var model_store = String(".aesir/models")
     var sampling = NativeSamplingConfig()
     var dp4a = Dp4aConfig()
+    var mmvq = MmvqConfig()
     var system = String("")
     var show_settings = False
     var config_path = String("")
@@ -704,6 +705,8 @@ def dispatch_native_serve(args: List[String]) raises:
             token_limit = bounded_decimal(value)
         elif flag == "--dp4a":
             dp4a = dp4a_config_from_spec(value)
+        elif flag == "--mmvq":
+            mmvq = mmvq_config_from_spec(value)
         elif flag == "--prefill-batch":
             prefill_batch = bounded_decimal(value)
             if prefill_batch != 1 and prefill_batch != 4:
@@ -778,7 +781,7 @@ def dispatch_native_serve(args: List[String]) raises:
         var session = Llama3CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, prefill_batch)
         serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, llama3_memory_plan(Int(model_size), plan.context_length, session.profile, session.prefill_batch).device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, session.prefill_batch)
     else:
-        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a)
+        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a, mmvq)
         serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
     _ = interrupts
     _ = blob_lease

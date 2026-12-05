@@ -28,6 +28,7 @@ from core.native_hardware import observe_host_memory, observe_cpu_name, bounded_
 from core.cuda_gate import CUDAGate
 from core.sampling_config import NativeSamplingConfig
 from core.dp4a_config import Dp4aConfig, dp4a_config_from_spec
+from core.mmvq_config import MmvqConfig, mmvq_config_from_spec
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession, monotonic_milliseconds
 
 

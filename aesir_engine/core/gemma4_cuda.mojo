@@ -11,6 +11,8 @@ from core.cuda_upload import upload_cuda_bytes
 from core.sampling_config import NativeSamplingConfig
 from core.packed_projection import four_matvec_kernel, block_matvec_kernel
 from core.dp4a_config import Dp4aConfig
+from core.mmvq_config import MmvqConfig
+from core.mmvq_projection import quantize_q8_1_kernel, mmvq_block_matvec_kernel
 from core.dp4a_projection import quantize_q8_kernel, dp4a_block_matvec_kernel, rotate_activation_kernel, dequant_fp_kernel, rotate_quantize_w_kernel, dp4a_rot_matvec_kernel
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession
 from core.grammar import BooleanJSONGrammar
@@ -81,6 +83,9 @@ struct Gemma4CUDASession(ControlledTextSession):
     var span_count: Int
     var span_active: Bool
     var dp4a: Dp4aConfig
+    var mmvq: MmvqConfig
+    var mmvq_bytes: DeviceBuffer[DType.uint8]
+    var mmvq_fallbacks: List[String]
     var q8_bytes: DeviceBuffer[DType.uint8]
     var q8_scales: DeviceBuffer[DType.float32]
     var q8_src: Int
@@ -99,10 +104,14 @@ struct Gemma4CUDASession(ControlledTextSession):
                  device_index: Int = 0, reserve_bytes: Int = 268435456,
                  sampling: NativeSamplingConfig = NativeSamplingConfig(),
                  prefix_cache: Bool = True, prefill_batch: Int = 0,
-                 dp4a: Dp4aConfig = Dp4aConfig()) raises:
+                 dp4a: Dp4aConfig = Dp4aConfig(),
+                 mmvq: MmvqConfig = MmvqConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
+        mmvq.validate()
+        self.mmvq = mmvq
+        self.mmvq_fallbacks = List[String]()
         self.q8_src = -1
         self.q8_columns = -1
         self.dp4a_fallbacks = List[String]()
@@ -169,6 +178,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.rot_qoff = List[Int]()
         self.rot_soff = List[Int]()
         self.q8_bytes = self.context.enqueue_create_buffer[DType.uint8](65536)
+        self.mmvq_bytes = self.context.enqueue_create_buffer[DType.uint8](8192 * 36)
         self.q8_scales = self.context.enqueue_create_buffer[DType.float32](8192)
         self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
@@ -182,7 +192,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description())
 
     def w(self) -> Bytes:
         return Bytes(unsafe_from_address=Int(self.weights.unsafe_ptr()))
@@ -260,6 +270,43 @@ struct Gemma4CUDASession(ControlledTextSession):
             self.context.enqueue_function[dp4a_block_matvec_kernel[13]](self.w(), self.a(), qb, qs, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
         else:
             self.context.enqueue_function[dp4a_block_matvec_kernel[14]](self.w(), self.a(), qb, qs, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+
+    def matvec_mmvq(mut self, name: String, src: Int, dst: Int, cls: Int, layer: Int) raises -> Bool:
+        # M-1 MMVQ routing: returns True when the MMVQ kernel ran.
+        # Anything not admitted (config, kind, shape) returns False and
+        # the caller falls through to the dp4a/FP routing; a wanted-but-
+        # not-admitted tensor is logged once per name (no silent fallback).
+        var t = self.model.tensors[name]
+        var wanted = self.mmvq.class_enabled(cls) and not self.mmvq.layer_exempt(layer)
+        var admitted = wanted and (t.kind == 12 or t.kind == 14) and t.columns % 256 == 0 and src % 32 == 0 and t.columns <= 65536 and src + t.columns <= 65536
+        if not admitted:
+            if wanted:
+                var seen = False
+                for n in self.mmvq_fallbacks:
+                    if n == name:
+                        seen = True
+                if not seen:
+                    self.mmvq_fallbacks.append(name)
+                    print("[mmvq] FP fallback (not admitted): " + name + " kind=" + String(t.kind) + " columns=" + String(t.columns))
+            return False
+        self.context.enqueue_function[quantize_q8_1_kernel](self.a(), Bytes(unsafe_from_address=Int(self.mmvq_bytes.unsafe_ptr())), Int64(src), Int64(t.columns), grid_dim=(t.columns // 32 + 127) // 128, block_dim=128)
+        var grid = (t.rows * 32 + 127) // 128
+        var qb = Bytes(unsafe_from_address=Int(self.mmvq_bytes.unsafe_ptr()))
+        if t.kind == 12:
+            self.context.enqueue_function[mmvq_block_matvec_kernel[12]](self.w(), self.a(), qb, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        else:
+            self.context.enqueue_function[mmvq_block_matvec_kernel[14]](self.w(), self.a(), qb, Int64(t.offset), Int64(t.columns), Int64(t.rows), Int64(src), Int64(dst), grid_dim=grid, block_dim=128)
+        return True
+
+    def matvec_decode(mut self, name: String, src: Int, dst: Int, cls: Int, layer: Int) raises:
+        # Decode routing precedence: MMVQ (M-1) -> dp4a (classes 0..2
+        # only; dp4a never covered q/k/v) -> FP matvec.
+        if self.matvec_mmvq(name, src, dst, cls, layer):
+            return
+        if cls <= 2:
+            self.matvec_dp4a(name, src, dst, cls, layer)
+        else:
+            self.matvec(name, src, dst)
 
     def build_rotated_all(mut self) raises:
         # H-1 harness: build the rotated Q8 weight copies for every admitted
@@ -582,12 +629,12 @@ struct Gemma4CUDASession(ControlledTextSession):
             var kv_layer = self.profile.kv_layer(layer)
             var kv_offset = self.kv_offsets[kv_layer]
             self.norm(prefix + "attn_norm.weight", X, N, self.profile.hidden_size)
-            self.matvec(prefix + "attn_q.weight", N, Q)
+            self.matvec_decode(prefix + "attn_q.weight", N, Q, 3, layer)
             self.norm(prefix + "attn_q_norm.weight", Q, Q, width, self.profile.attention_heads)
             self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(Q), Int64(width), Int64(self.profile.attention_heads), Int64(self.position), freq_base, Int64(factors), grid_dim=(width * self.profile.attention_heads // 2 + 127) // 128, block_dim=128)
             if self.profile.owns_kv(layer):
-                self.matvec(prefix + "attn_k.weight", N, K)
-                self.matvec(prefix + "attn_v.weight", N, V)
+                self.matvec_decode(prefix + "attn_k.weight", N, K, 4, layer)
+                self.matvec_decode(prefix + "attn_v.weight", N, V, 5, layer)
                 self.norm(prefix + "attn_k_norm.weight", K, K, width, self.profile.kv_heads)
                 self.norm("", V, V, width, self.profile.kv_heads)
                 var kv_width = width * self.profile.kv_heads
@@ -611,14 +658,14 @@ struct Gemma4CUDASession(ControlledTextSession):
                 self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             else:
                 self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
-            self.matvec_dp4a(prefix + "attn_output.weight", ATT, TEMP, 2, layer)
+            self.matvec_decode(prefix + "attn_output.weight", ATT, TEMP, 2, layer)
             self.norm(prefix + "post_attention_norm.weight", TEMP, TEMP, self.profile.hidden_size)
             self.element(1, X, TEMP, X, self.profile.hidden_size)
             self.norm(prefix + "ffn_norm.weight", X, N, self.profile.hidden_size)
-            self.matvec_dp4a(prefix + "ffn_up.weight", N, UP, 0, layer)
-            self.matvec_dp4a(prefix + "ffn_gate.weight", N, GATE, 0, layer)
+            self.matvec_decode(prefix + "ffn_up.weight", N, UP, 0, layer)
+            self.matvec_decode(prefix + "ffn_gate.weight", N, GATE, 0, layer)
             self.element(2, GATE, UP, UP, self.profile.ffn_size(layer))
-            self.matvec_dp4a(prefix + "ffn_down.weight", UP, TEMP, 1, layer)
+            self.matvec_decode(prefix + "ffn_down.weight", UP, TEMP, 1, layer)
             self.norm(prefix + "post_ffw_norm.weight", TEMP, TEMP, self.profile.hidden_size)
             self.element(1, X, TEMP, X, self.profile.hidden_size)
             self.matvec(prefix + "inp_gate.weight", X, N)
