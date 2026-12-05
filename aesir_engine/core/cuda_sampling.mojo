@@ -188,6 +188,11 @@ def argmax_merge(values: Floats, ids: Integers, bad_flags: Integers,
         output.unsafe_store(0, selected)
 
 
+# U5 reconciliation (2026-12-05): main-side substance for this file was
+# exactly this boolean-JSON path (+36/-0 vs base), ported verbatim at U1;
+# the Turing S6 parallel argmax below stands untouched. QS-4-class min_p
+# wiring verified present on this path: config.min_p reaches the device
+# sampling kernel (see select()). No main-side content remains untaken.
 def select_boolean_json_token(logits: Floats, output: Integers,
                               offset: Int64, first: Int64, second: Int64):
     """Greedy choice only among the next canonical JSON literal tokens."""
