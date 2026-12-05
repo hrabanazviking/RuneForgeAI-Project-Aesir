@@ -32,6 +32,7 @@ from core.mmvq_config import MmvqConfig, mmvq_config_from_spec
 from core.lut_config import LutConfig, lut_config_from_spec
 from core.flash_config import FlashConfig, flash_config_from_spec
 from core.spec_config import SpecConfig, spec_config_from_spec
+from core.batch_config import BatchConfig, batch_config_from_spec
 from core.generation_control import GenerationControl, NativeGenerationStatus, ControlledTextSession, monotonic_milliseconds
 
 

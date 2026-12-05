@@ -15,6 +15,7 @@ from core.mmvq_config import MmvqConfig
 from core.lut_config import LutConfig
 from core.flash_config import FlashConfig
 from core.spec_config import SpecConfig
+from core.batch_config import BatchConfig
 from core.flash_attention import flash_attention_kernel, flash_combine_kernel, flash_split_count, FlashFloats
 from core.lut_projection import lut_block_matvec_kernel, lut_q6k_block_matvec_kernel, lut_build_q6k_coef_kernel, LutFloats
 from core.mmvq_projection import quantize_q8_1_kernel, mmvq_block_matvec_kernel
@@ -45,6 +46,22 @@ comptime PLE_TEMP = 53248
 comptime LOGITS = 64000
 comptime SCORES = LOGITS + 262144
 comptime SPAN_CAPACITY_ROWS = 64
+
+
+
+struct BatchOutcome(Copyable, Movable):
+    """One sequence's result from a batched generation round."""
+    var answer: String
+    var prompt_tokens: Int
+    var generated_tokens: Int
+    var finish_reason: String
+
+    def __init__(out self, answer: String, prompt_tokens: Int,
+                 generated_tokens: Int, finish_reason: String):
+        self.answer = answer
+        self.prompt_tokens = prompt_tokens
+        self.generated_tokens = generated_tokens
+        self.finish_reason = finish_reason
 
 
 struct Gemma4CUDASession(ControlledTextSession):
@@ -92,6 +109,9 @@ struct Gemma4CUDASession(ControlledTextSession):
     var lut: LutConfig
     var flash: FlashConfig
     var spec: SpecConfig
+    var batch: BatchConfig
+    var kv_region: Int
+    var cache_elements: Int
     var spec_logits: DeviceBuffer[DType.float32]
     var spec_head_ok: Bool
     var spec_queue: List[Int]
@@ -135,7 +155,8 @@ struct Gemma4CUDASession(ControlledTextSession):
                  mmvq: MmvqConfig = MmvqConfig(),
                  lut: LutConfig = LutConfig(),
                  flash: FlashConfig = FlashConfig(),
-                 spec: SpecConfig = SpecConfig()) raises:
+                 spec: SpecConfig = SpecConfig(),
+                 batch: BatchConfig = BatchConfig()) raises:
         sampling.validate()
         dp4a.validate()
         self.dp4a = dp4a
@@ -147,6 +168,14 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.flash = flash
         spec.validate()
         self.spec = spec
+        batch.validate()
+        if batch.enabled and spec.enabled:
+            raise Error("Batch serving and speculation are mutually exclusive modes")
+        if batch.enabled and (dp4a.enabled or mmvq.enabled or lut.enabled):
+            raise Error("Batch serving requires the exact FP projection paths (dp4a/mmvq/lut off)")
+        self.batch = batch
+        self.kv_region = 0
+        self.cache_elements = 0
         self.spec_queue = List[Int]()
         self.spec_qpos = 0
         self.spec_rounds = 0
@@ -230,7 +259,8 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.q8_bytes = self.context.enqueue_create_buffer[DType.uint8](65536)
         self.mmvq_bytes = self.context.enqueue_create_buffer[DType.uint8](8192 * 36)
         self.q8_scales = self.context.enqueue_create_buffer[DType.float32](8192)
-        self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements)
+        self.cache_elements = cache_elements
+        self.cache = self.context.enqueue_create_buffer[DType.float32](cache_elements * (batch.size if batch.enabled else 1))
         self.output = self.context.enqueue_create_buffer[DType.int32](1)
         self.host_output = self.context.enqueue_create_host_buffer[DType.int32](1)
         self.sampler = NativeCUDASampler(self.context, self.profile.vocabulary_size, sampling)
@@ -270,7 +300,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
             self.model.source.mmap_ptr.unsafe_bitcast[UInt8](), Int(self.model.source.file_size))
-        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description())
+        print("[CUDA] native Mojo " + self.profile.label() + "; device=" + String(device_index) + " api=cuda layers=" + String(self.profile.layer_count) + "/" + String(self.profile.layer_count) + " weights_bytes=" + String(self.model.source.file_size) + " kv_bytes=" + String(memory.kv_bytes) + " context=" + String(admitted_context) + " host_staging_bytes=" + String(staging_bytes) + " cpu_offload=0; " + self.dp4a.description() + "; " + self.mmvq.description() + "; " + self.lut.description() + "; " + self.flash.description() + "; " + self.spec.description() + "; " + self.batch.description())
         if self.lut.enabled:
             self.build_lut_coef()
 
@@ -627,7 +657,7 @@ struct Gemma4CUDASession(ControlledTextSession):
             var factors = -1 if local else self.model.tensors["rope_freqs.weight"].offset
             var freq_base = Float32(10000 if local else 1000000)
             var kv_layer = self.profile.kv_layer(layer)
-            var kv_offset = self.kv_offsets[kv_layer]
+            var kv_offset = self.kv_region + self.kv_offsets[kv_layer]
             for t in range(batch):
                 var base = t * self.stride
                 self.norm(prefix + "attn_norm.weight", base + X, base + N, hidden)
@@ -1071,6 +1101,301 @@ struct Gemma4CUDASession(ControlledTextSession):
         return self.spec_step(token)
 
 
+    def batch_tokenize(mut self, system: String, prompt: String) raises -> List[Int]:
+        """The begin_turn position-0 token build (BOS + optional
+        system message + user message + generation prompt), shared
+        by every sequence of a batch round."""
+        var tokens = List[Int]()
+        tokens.append(self.tokenizer.vocabulary.bos_token_id)
+        if system != "":
+            self.tokenizer.append_message(tokens, "system", system)
+        self.tokenizer.append_message(tokens, "user", prompt)
+        self.tokenizer.append_generation_prompt(tokens)
+        return tokens^
+
+    def batch_forward(mut self, tokens: List[Int], positions: List[Int]) raises -> List[Int]:
+        """One batched decode step: batch.size independent sequences,
+        one new token each, through ONE weight pass.
+
+        Mirrors forward() per sequence and verify_tile() per row:
+        embeddings/PLE/norms/element ops run per row at that row's
+        arena base; the projections run ONCE per layer through
+        project_tile_n at tile width 4 (batch 2 pads rows 2..3 with
+        a mirror of row 0 whose outputs are discarded -- projections
+        are pure per-row functions, so pad rows cannot contaminate
+        real rows); attention runs per sequence against that
+        sequence's own KV region (region s at s * cache_elements in
+        the one cache buffer) with forward()'s exact four-way
+        dispatch. Per-sequence KV is per-sequence ring/linear
+        buffers in the region -- PagedKVCache (core/mimir_well) is
+        a host page allocator not connected to the GPU attention
+        path, and regions give every kernel its existing
+        (pointer, offset) contract unchanged.
+
+        Aliasing discipline (the S-1 law): a step commits exactly
+        ONE new position per sequence, and that sequence's cache
+        write lands immediately before its attention within the
+        layer loop, so a shared-KV local layer can only ever read
+        committed positions plus the current one -- the serial
+        forward's own invariant. No tile-private view is needed
+        because no second uncommitted position of the sequence
+        exists in its ring.
+        """
+        comptime TW = 4
+        if not self.healthy or not self.batch.enabled:
+            raise Error("Batch forward requires a healthy batch-enabled session")
+        var real = self.batch.size
+        if len(tokens) != real or len(positions) != real:
+            raise Error("Batch forward requires exactly batch.size tokens and positions")
+        for s in range(real):
+            if tokens[s] < 0 or tokens[s] >= self.profile.vocabulary_size:
+                raise Error("Batch token exceeds vocabulary")
+            if positions[s] < 0 or positions[s] >= self.context_length:
+                raise Error("Batch position exceeds context bounds")
+        self.healthy = False
+        var hidden = self.profile.hidden_size
+        var ple_width = self.profile.layer_count * self.profile.per_layer_input_size
+        for t in range(TW):
+            var base = t * self.stride
+            var token = tokens[t] if t < real else tokens[0]
+            if t < real:
+                self.sampler.record(token)
+            self.embed("token_embd.weight", token, base + X, sqrt(Float32(hidden)))
+            self.embed("per_layer_token_embd.weight", token, base + PLE, 16)
+        self.project_tile_n("per_layer_model_proj.weight", X, PLE_TEMP, TW)
+        for t in range(TW):
+            var base = t * self.stride
+            self.norm("per_layer_proj_norm.weight", base + PLE_TEMP, base + PLE_TEMP, self.profile.per_layer_input_size, self.profile.layer_count, 1.0 / sqrt(Float32(hidden)))
+            self.element(1, base + PLE, base + PLE_TEMP, base + PLE, ple_width, 1.0 / sqrt(Float32(2)))
+        for layer in range(self.profile.layer_count):
+            var prefix = "blk." + String(layer) + "."
+            var local = self.profile.is_local(layer)
+            var width = self.profile.head_dim(layer)
+            var capacity = 512 if local else self.context_length
+            var factors = -1 if local else self.model.tensors["rope_freqs.weight"].offset
+            var freq_base = Float32(10000 if local else 1000000)
+            var kv_layer = self.profile.kv_layer(layer)
+            for t in range(TW):
+                var base = t * self.stride
+                self.norm(prefix + "attn_norm.weight", base + X, base + N, hidden)
+            self.project_tile_n(prefix + "attn_q.weight", N, Q, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                var position = positions[t] if t < real else positions[0]
+                self.norm(prefix + "attn_q_norm.weight", base + Q, base + Q, width, self.profile.attention_heads)
+                self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + Q), Int64(width), Int64(self.profile.attention_heads), Int64(position), freq_base, Int64(factors), grid_dim=(width * self.profile.attention_heads // 2 + 127) // 128, block_dim=128)
+            if self.profile.owns_kv(layer):
+                self.project_tile_n(prefix + "attn_k.weight", N, K, TW)
+                self.project_tile_n(prefix + "attn_v.weight", N, V, TW)
+                var kv_width = width * self.profile.kv_heads
+                for s in range(real):
+                    var base = s * self.stride
+                    var position = positions[s]
+                    self.norm(prefix + "attn_k_norm.weight", base + K, base + K, width, self.profile.kv_heads)
+                    self.norm("", base + V, base + V, width, self.profile.kv_heads)
+                    self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + K), Int64(width), Int64(self.profile.kv_heads), Int64(position), freq_base, Int64(factors), grid_dim=(kv_width // 2 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(base + K), Int64(base + V), Int64(s * self.cache_elements + self.kv_offsets[kv_layer]), Int64(capacity), Int64(kv_width), Int64(position), grid_dim=(kv_width + 127) // 128, block_dim=128)
+            for s in range(real):
+                var base = s * self.stride
+                var position = positions[s]
+                var attn_base = s * self.cache_elements + self.kv_offsets[kv_layer]
+                var count = min(position + 1, capacity)
+                var start_pos = position + 1 - count
+                if self.flash.enabled and not local and count >= 64:
+                    var fsplits = flash_split_count(width, count)
+                    if width == 256:
+                        self.context.enqueue_function[flash_attention_kernel[256]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                    else:
+                        self.context.enqueue_function[flash_attention_kernel[512]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[flash_combine_kernel](self.a(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(fsplits), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                elif self.flash.enabled and local and count >= 64:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    comptime LSPLITS = 32
+                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * LSPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                elif not local and count >= 1024:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    comptime SPLITS = 32
+                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                else:
+                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(base + ATT), Int64(attn_base), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+            self.project_tile_n(prefix + "attn_output.weight", ATT, TEMP, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                self.norm(prefix + "post_attention_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.norm(prefix + "ffn_norm.weight", base + X, base + N, hidden)
+            self.project_tile_n(prefix + "ffn_up.weight", N, UP, TW)
+            self.project_tile_n(prefix + "ffn_gate.weight", N, GATE, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                self.element(2, base + GATE, base + UP, base + UP, self.profile.ffn_size(layer))
+            self.project_tile_n(prefix + "ffn_down.weight", UP, TEMP, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                self.norm(prefix + "post_ffw_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+            self.project_tile_n(prefix + "inp_gate.weight", X, N, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                self.element(2, base + N, base + PLE + layer * self.profile.per_layer_input_size, base + N, self.profile.per_layer_input_size)
+            self.project_tile_n(prefix + "proj.weight", N, TEMP, TW)
+            for t in range(TW):
+                var base = t * self.stride
+                self.norm(prefix + "post_norm.weight", base + TEMP, base + TEMP, hidden)
+                self.element(1, base + X, base + TEMP, base + X, hidden)
+                self.element(3, base + X, self.model.tensors[prefix + "layer_output_scale.weight"].offset, base + X, hidden)
+        for t in range(TW):
+            var base = t * self.stride
+            self.norm("output_norm.weight", base + X, base + N, hidden)
+        self.head_tile(TW)
+        var vocab = self.profile.vocabulary_size
+        var sl = Floats(unsafe_from_address=Int(self.spec_logits.unsafe_ptr()))
+        for t in range(TW):
+            var off = t * vocab
+            self.context.enqueue_function[element_kernel](self.w(), sl, Int64(4), Int64(off), Int64(0), Int64(off), Int64(vocab), Float32(30), grid_dim=(vocab + 127) // 128, block_dim=128)
+        for s in range(real):
+            self.sampler.select(sl, s * vocab, self.spec_output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]().unsafe_offset(s), vocab, -1, -1)
+        self.context.enqueue_copy(self.spec_host_output, self.spec_output)
+        self.context.synchronize()
+        var preds = List[Int]()
+        for s in range(real):
+            var r = Int(self.spec_host_output[s])
+            if r < 0 or r >= vocab:
+                raise Error("Batch forward produced non-finite logits")
+            preds.append(r)
+        self.healthy = True
+        return preds^
+
+    def batch_generate(mut self, prompts: List[String], systems: List[String], max_tokens: List[Int], timeout_ms: Int) raises -> List[BatchOutcome]:
+        """Generate for batch.size independent one-shot documents.
+
+        Each sequence is prefilled into its own KV region with the
+        production prefill path (prefill_tile / forward at that
+        region, so per-sequence prefill is the single-sequence
+        prefill by construction), then all sequences decode in
+        lockstep through batch_forward: per-sequence EOS/stop,
+        token budget and finish reason are tracked host-side per
+        sequence, exactly the next_chunk discipline, except a
+        finished sequence's closing EOS forward is skipped (its
+        region is discarded with the round; no next turn exists).
+        Finished sequences keep a frozen position and are fed EOS;
+        their rows compute but are never read, and their position
+        can never advance into a neighbour's region.
+        """
+        if not self.batch.enabled:
+            raise Error("Batch generation requires a batch-enabled session")
+        if not self.healthy or self.generating:
+            raise Error("Batch generation requires an idle healthy session")
+        if self.sampler.config.repetition_penalty != 1:
+            raise Error("Batch serving requires repetition penalty 1 (the sampler history is session-shared)")
+        if self.boolean_grammar.active or self.span_active:
+            raise Error("Batch serving does not admit grammar or image spans")
+        var real = self.batch.size
+        if len(prompts) != real or len(systems) != real or len(max_tokens) != real:
+            raise Error("Batch generation requires exactly batch.size prompts, systems and limits")
+        var deadline = monotonic_milliseconds() + timeout_ms if timeout_ms > 0 else 0
+        var gen_tokens = List[List[Int]]()
+        var pending = List[Int]()
+        var pos = List[Int]()
+        var active = List[Bool]()
+        var finish = List[String]()
+        var gen_count = List[Int]()
+        var prompt_count = List[Int]()
+        var inputs = List[Int]()
+        for s in range(real):
+            gen_tokens.append(List[Int]())
+            pending.append(-1)
+            pos.append(0)
+            active.append(True)
+            finish.append(String(""))
+            gen_count.append(0)
+            prompt_count.append(0)
+            inputs.append(0)
+        for s in range(real):
+            var tokens = self.batch_tokenize(systems[s], prompts[s])
+            prompt_count[s] = len(tokens)
+            if prompts[s].byte_length() == 0 or max_tokens[s] < 1 or len(tokens) + max_tokens[s] + 1 > self.context_length:
+                active[s] = False
+                finish[s] = "error_context"
+                continue
+            self.kv_region = s * self.cache_elements
+            self.position = 0
+            self.committed_tokens.clear()
+            var i = 0
+            while i < len(tokens):
+                if self.prefill_batch > 1 and len(tokens) - 1 - i >= self.prefill_batch:
+                    self.prefill_tile(tokens, i)
+                    i += self.prefill_batch
+                    continue
+                pending[s] = self.forward(tokens[i], i == len(tokens) - 1)
+                i += 1
+            pos[s] = self.position
+        self.kv_region = 0
+        self.position = 0
+        self.committed_tokens.clear()
+        var eos_id = self.tokenizer.vocabulary.eos_token_id
+        var turn_id = self.tokenizer.control("<turn|>")
+        var eos_tok = self.tokenizer.control("<eos>")
+        while True:
+            var any_active = False
+            for s in range(real):
+                if active[s]:
+                    any_active = True
+            if not any_active:
+                break
+            if deadline > 0 and monotonic_milliseconds() > deadline:
+                for s in range(real):
+                    if active[s]:
+                        active[s] = False
+                        finish[s] = "timeout"
+                break
+            for s in range(real):
+                if not active[s]:
+                    inputs[s] = eos_id
+                    continue
+                var tok = pending[s]
+                if tok == eos_id or tok == turn_id or tok == eos_tok:
+                    active[s] = False
+                    finish[s] = "eos"
+                    inputs[s] = eos_id
+                    continue
+                var lst = gen_tokens[s].copy()
+                lst.append(tok)
+                gen_tokens[s] = lst.copy()
+                gen_count[s] += 1
+                inputs[s] = tok
+                if gen_count[s] >= max_tokens[s]:
+                    active[s] = False
+                    finish[s] = "length"
+            var any_left = False
+            for s in range(real):
+                if active[s]:
+                    any_left = True
+            if not any_left:
+                break
+            var preds = self.batch_forward(inputs, pos)
+            for s in range(real):
+                if active[s]:
+                    pending[s] = preds[s]
+                    pos[s] += 1
+        var out = List[BatchOutcome]()
+        for s in range(real):
+            var decoder = RuneStreamDecoder()
+            var text = String("")
+            for tok in gen_tokens[s]:
+                var spelling = self.tokenizer.vocabulary.vocab[tok].replace("▁", " ")
+                text += decoder.decode_token(spelling)
+            text += decoder.flush()
+            out.append(BatchOutcome(text, prompt_count[s], gen_count[s], finish[s]))
+        return out^
+
+
     def _check_span(mut self, start: Int, count: Int) raises:
         if self.generating:
             raise Error("Cannot arm an image span during generation")
@@ -1147,7 +1472,7 @@ struct Gemma4CUDASession(ControlledTextSession):
             var factors = -1 if local else self.model.tensors["rope_freqs.weight"].offset
             var freq_base = Float32(10000 if local else 1000000)
             var kv_layer = self.profile.kv_layer(layer)
-            var kv_offset = self.kv_offsets[kv_layer]
+            var kv_offset = self.kv_region + self.kv_offsets[kv_layer]
             self.norm(prefix + "attn_norm.weight", X, N, self.profile.hidden_size)
             self.matvec_decode(prefix + "attn_q.weight", N, Q, 3, layer)
             self.norm(prefix + "attn_q_norm.weight", Q, Q, width, self.profile.attention_heads)

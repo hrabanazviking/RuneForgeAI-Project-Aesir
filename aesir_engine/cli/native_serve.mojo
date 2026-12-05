@@ -1,6 +1,6 @@
 """Native loopback HTTP orchestration over the serialized CUDA contract."""
 from std.ffi import external_call
-from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec, LutConfig, lut_config_from_spec, FlashConfig, flash_config_from_spec, SpecConfig, spec_config_from_spec,
+from aesir import (Gemma4CUDASession, Llama3CUDASession, Dp4aConfig, dp4a_config_from_spec, MmvqConfig, mmvq_config_from_spec, LutConfig, lut_config_from_spec, FlashConfig, flash_config_from_spec, SpecConfig, spec_config_from_spec, BatchConfig, batch_config_from_spec,
                    NativeSamplingConfig, ControlledTextSession, GenerationControl,
                    choose_native_cuda_plan, bounded_decimal, monotonic_milliseconds,
                    llama3_memory_plan)
@@ -629,6 +629,253 @@ def serve_loaded[T: ControlledTextSession](mut session: T, port: Int, key: Strin
     _ = owner
 
 
+
+struct HeldOllamaRequest:
+    var client: OwnedFD
+    var path: String
+    var request: OllamaRequest
+
+    def __init__(out self, var owned: OwnedFD, path: String, var request: OllamaRequest):
+        self.client = owned^
+        self.path = path
+        self.request = request^
+
+
+def batch_sampling_equal(a: NativeSamplingConfig, b: NativeSamplingConfig) -> Bool:
+    return (a.temperature == b.temperature and a.top_k == b.top_k
+            and a.top_p == b.top_p and a.min_p == b.min_p
+            and a.repetition_penalty == b.repetition_penalty
+            and a.repeat_last_n == b.repeat_last_n and a.seed == b.seed)
+
+
+def batch_admissible(request: OllamaRequest) -> Bool:
+    """A request may join a batch round only if the shared-sampler
+    discipline holds for it: repetition penalty 1 (the sampler
+    history is session-shared and numerically inert only at
+    penalty 1) and non-streaming (a round answers whole)."""
+    return request.sampling.repetition_penalty == 1 and not request.stream
+
+
+def batch_handle_client(var client: OwnedFD, port: Int, io_timeout_ms: Int,
+        interrupt_fd: Int, model: OllamaModelInfo, model_store: String,
+        device_bytes: Int, context: Int,
+        sampling_defaults: NativeSamplingConfig, system_defaults: String,
+        has_system_defaults: Bool, read_deadline_ms: Int,
+        mut session: Gemma4CUDASession, token_limit: Int, timeout_ms: Int,
+        mut round_slots: List[HeldOllamaRequest],
+        mut held: List[HeldOllamaRequest],
+        seed_sampling: NativeSamplingConfig, have_seed: Bool) raises -> Bool:
+    """Read one connected client and route it: GET surfaces answer
+    inline; an admissible generate/chat request joins the round
+    (as seed when the round is empty, else only on identical
+    sampling); anything else is held for the single-sequence path.
+    Returns True when the client seeded the round."""
+    var deadline = monotonic_milliseconds() + read_deadline_ms
+    var head = LocalHTTPHead(receive_head(client.fd, deadline, interrupt_fd), port, "", False)
+    if head.status != 200:
+        send_local(client.fd, local_response(head.status, "", True), io_timeout_ms, interrupt_fd)
+        return False
+    if head.method == "GET" and head.path == "/api/version":
+        send_local(client.fd, local_response(200, ollama_version(), True), io_timeout_ms, interrupt_fd)
+        return False
+    if head.method == "GET" and head.path == "/api/tags":
+        send_local(client.fd, local_response(200, ollama_catalog_tags(ollama_catalog_models(model_store, model)), True), io_timeout_ms, interrupt_fd)
+        return False
+    if head.method == "GET" and head.path == "/api/ps":
+        send_local(client.fd, local_response(200, ollama_ps(model, device_bytes, context), True), io_timeout_ms, interrupt_fd)
+        return False
+    if head.method == "POST" and (head.path == "/api/generate" or head.path == "/api/chat"):
+        var raw = receive_body(client.fd, head.length, deadline, interrupt_fd)
+        var request = OllamaRequest(raw, sampling_defaults, system_defaults if has_system_defaults else "")
+        if not ollama_model_matches(request.model, model.name):
+            send_local(client.fd, local_response(404, "", True), io_timeout_ms, interrupt_fd)
+            return False
+        if (head.path == "/api/generate" and request.has_messages) or (head.path == "/api/chat" and not request.has_messages) or (head.path == "/api/generate" and not request.has_prompt):
+            send_local(client.fd, local_response(400, "", True), io_timeout_ms, interrupt_fd)
+            return False
+        require_loaded_context(request.num_ctx, context)
+        if batch_admissible(request) and (not have_seed or batch_sampling_equal(request.sampling, seed_sampling)):
+            var seeded = not have_seed
+            round_slots.append(HeldOllamaRequest(client^, head.path, request^))
+            return seeded
+        if not have_seed and not batch_admissible(request):
+            batch_serve_single(session, HeldOllamaRequest(client^, head.path, request^), model, context, token_limit, timeout_ms, io_timeout_ms, interrupt_fd)
+            return False
+        held.append(HeldOllamaRequest(client^, head.path, request^))
+        return False
+    send_local(client.fd, local_response(404, "", True), io_timeout_ms, interrupt_fd)
+    return False
+
+
+def serve_batched_gemma4(mut session: Gemma4CUDASession, port: Int,
+        context: Int, token_limit: Int, timeout_ms: Int,
+        io_timeout_ms: Int, interrupt_fd: Int,
+        model: OllamaModelInfo, model_store: String, device_bytes: Int,
+        sampling_defaults: NativeSamplingConfig,
+        system_defaults: String, has_system_defaults: Bool,
+        batch_size: Int) raises:
+    """B-1 batched Ollama surface (Gemma 4 only): co-scheduled
+    rounds of up to batch_size independent chat/generate requests
+    through the session's batch_generate. The first request seeds
+    a round; a short grace window collects concurrent arrivals
+    with IDENTICAL sampling; the round decodes in lockstep through
+    one engine instance. A short round is padded with a duplicate
+    of the seed request whose outcomes are discarded (rows are
+    independent regions; a duplicate cannot contaminate). Requests
+    that cannot join a round (streaming, repetition penalty != 1,
+    different sampling) are held and served afterwards through the
+    ordinary single-sequence path, in arrival order. Elapsed per
+    response is the whole-round elapsed (the G2 floor
+    convention)."""
+    var listener = listen_local(port)
+    var owner = register_service(model_store, port, model.name, model.digest, "ollama")
+    var stop = GenerationControl(0, interrupt_fd)
+    var pending = List[PendingClient]()
+    var held = List[HeldOllamaRequest]()
+    print("Ollama-compatible BATCHED inference ready at http://127.0.0.1:" + String(port) +
+          "; backend=cuda; profile=gemma4; batch_size=" + String(batch_size) +
+          "; grace_ms=1500; context=" + String(context) + "; max_tokens=" + String(token_limit) +
+          "; " + session.batch.description())
+    _ = external_call["fflush", Int32](Int(0))
+    while stop.stop_reason() == "":
+        var round_slots = List[HeldOllamaRequest]()
+        var seeded = False
+        while not seeded and stop.stop_reason() == "":
+            if len(held) > 0:
+                var h = held.pop(0)
+                if batch_admissible(h.request):
+                    round_slots.append(h^)
+                    seeded = True
+                else:
+                    try:
+                        batch_serve_single(session, h^, model, context, token_limit, timeout_ms, io_timeout_ms, interrupt_fd)
+                    except:
+                        print("[batch] held single-path request failed")
+                continue
+            var next = next_client(listener.fd, pending, interrupt_fd)
+            var client = next.detach()
+            try:
+                seeded = batch_handle_client(client^, port, io_timeout_ms, interrupt_fd, model, model_store, device_bytes, context, sampling_defaults, system_defaults, has_system_defaults, io_timeout_ms, session, token_limit, timeout_ms, round_slots, held, NativeSamplingConfig(), False)
+            except:
+                print("[batch] seed read failed; client dropped")
+                _ = external_call["fflush", Int32](Int(0))
+        if not seeded:
+            break
+        var grace_end = monotonic_milliseconds() + 1500
+        while len(round_slots) < batch_size and monotonic_milliseconds() < grace_end and stop.stop_reason() == "":
+            var fd = accept_local_ready(listener.fd)
+            if fd < 0:
+                continue
+            var client = OwnedFD(fd)
+            var seed_sampling = round_slots[0].request.sampling.copy()
+            try:
+                _ = batch_handle_client(client^, port, io_timeout_ms, interrupt_fd, model, model_store, device_bytes, context, sampling_defaults, system_defaults, has_system_defaults, min(io_timeout_ms, 2000), session, token_limit, timeout_ms, round_slots, held, seed_sampling, True)
+            except:
+                print("[batch] grace read failed; client dropped")
+                _ = external_call["fflush", Int32](Int(0))
+        var hi = 0
+        while hi < len(held) and len(round_slots) < batch_size:
+            if batch_admissible(held[hi].request) and batch_sampling_equal(held[hi].request.sampling, round_slots[0].request.sampling):
+                var h = held.pop(hi)
+                round_slots.append(h^)
+            else:
+                hi += 1
+        var round_start = monotonic_milliseconds()
+        var n = len(round_slots)
+        print("[batch] round size=" + String(n) + " of max " + String(batch_size))
+        _ = external_call["fflush", Int32](Int(0))
+        try:
+            session.reset()
+            session.configure_sampling(round_slots[0].request.sampling)
+            var prompts = List[String]()
+            var systems = List[String]()
+            var limits = List[Int]()
+            for j in range(n):
+                prompts.append(round_slots[j].request.prompt if round_slots[j].path == "/api/generate" else round_slots[j].request.chat_prompt)
+                systems.append(round_slots[j].request.system)
+                limits.append(resolve_request_token_limit(round_slots[j].request.num_predict, token_limit))
+            while len(prompts) < batch_size:
+                prompts.append(prompts[0])
+                systems.append(systems[0])
+                limits.append(limits[0])
+            var outcomes = session.batch_generate(prompts, systems, limits, timeout_ms)
+            var elapsed = monotonic_milliseconds() - round_start
+            for j in range(n):
+                var status = 200
+                var body = String("")
+                if outcomes[j].finish_reason == "timeout":
+                    status = 504
+                elif outcomes[j].finish_reason == "error_context":
+                    status = 422
+                elif round_slots[j].path == "/api/generate":
+                    body = ollama_generate_response(model.name, outcomes[j].answer, outcomes[j].finish_reason, outcomes[j].prompt_tokens, outcomes[j].generated_tokens, elapsed)
+                else:
+                    body = ollama_chat_response(model.name, outcomes[j].answer, outcomes[j].finish_reason, outcomes[j].prompt_tokens, outcomes[j].generated_tokens, elapsed)
+                try:
+                    send_local(round_slots[j].client.fd, local_response(status, body, True), io_timeout_ms, interrupt_fd)
+                except:
+                    print("[batch] response not delivered slot=" + String(j))
+            print("[batch] round done elapsed_ms=" + String(elapsed))
+        except error:
+            print("[batch] round failed: " + String(error))
+            for j in range(n):
+                try:
+                    send_local(round_slots[j].client.fd, local_response(500, "", True), io_timeout_ms, interrupt_fd)
+                except:
+                    pass
+        _ = external_call["fflush", Int32](Int(0))
+    print("Native batched inference service stopped")
+    _ = listener
+    _ = owner
+
+
+def batch_serve_single(mut session: Gemma4CUDASession, var slot: HeldOllamaRequest,
+        model: OllamaModelInfo, context: Int, token_limit: Int,
+        timeout_ms: Int, io_timeout_ms: Int, interrupt_fd: Int) raises:
+    """The ordinary single-sequence Ollama path for a request that
+    cannot join a batch round (streaming or penalized sampling)."""
+    var start = monotonic_milliseconds()
+    try:
+        require_loaded_context(slot.request.num_ctx, context)
+        var request_tokens = resolve_request_token_limit(slot.request.num_predict, token_limit)
+        session.reset()
+        session.configure_sampling(slot.request.sampling)
+        session.configure_control(timeout_ms, interrupt_fd)
+        var prompt = slot.request.prompt if slot.path == "/api/generate" else slot.request.chat_prompt
+        session.begin_turn(prompt, slot.request.system, request_tokens)
+        var answer = String("")
+        var status = 200
+        if slot.request.stream:
+            send_stream_head(slot.client.fd, "application/x-ndjson", io_timeout_ms, interrupt_fd)
+        while session.status().generating:
+            var chunk = session.next_chunk()
+            answer += chunk
+            if answer.byte_length() > 1048576:
+                _ = session.cancel()
+                status = 413
+                break
+            if slot.request.stream and chunk.byte_length() > 0:
+                send_local(slot.client.fd,
+                    ollama_generate_chunk(model.name, chunk) if slot.path == "/api/generate" else ollama_chat_chunk(model.name, chunk),
+                    io_timeout_ms, interrupt_fd)
+        var state = session.status()
+        if state.finish_reason == "timeout":
+            status = 504
+        var elapsed = monotonic_milliseconds() - start
+        var body = ollama_generate_response(model.name, "" if slot.request.stream else answer, state.finish_reason, state.prompt_tokens, state.generated_tokens, elapsed) if slot.path == "/api/generate" else ollama_chat_response(model.name, "" if slot.request.stream else answer, state.finish_reason, state.prompt_tokens, state.generated_tokens, elapsed)
+        if slot.request.stream:
+            send_local(slot.client.fd, body + "\n", io_timeout_ms, interrupt_fd)
+        else:
+            send_local(slot.client.fd, local_response(status, body, True), io_timeout_ms, interrupt_fd)
+    except:
+        try:
+            send_local(slot.client.fd, local_response(500, "", True), io_timeout_ms, interrupt_fd)
+        except:
+            pass
+    _ = slot.client.fd
+
+
+
 def dispatch_native_serve(args: List[String]) raises:
     if len(args) < 2:
         raise Error("Usage: aesir serve <model> --accel cuda --api-key-file <private-file> | aesir serve <model-name> --accel cuda --ollama")
@@ -654,6 +901,7 @@ def dispatch_native_serve(args: List[String]) raises:
     var lut = LutConfig()
     var flash = FlashConfig()
     var spec = SpecConfig()
+    var batch = BatchConfig()
     var system = String("")
     var show_settings = False
     var config_path = String("")
@@ -716,6 +964,8 @@ def dispatch_native_serve(args: List[String]) raises:
             flash = flash_config_from_spec(value)
         elif flag == "--spec":
             spec = spec_config_from_spec(value)
+        elif flag == "--batch":
+            batch = batch_config_from_spec(value)
         elif flag == "--prefill-batch":
             prefill_batch = bounded_decimal(value)
             if prefill_batch != 1 and prefill_batch != 4:
@@ -775,6 +1025,10 @@ def dispatch_native_serve(args: List[String]) raises:
         model_path, profile, context, device, reserve
     )
     var plan = selection.plan.copy()
+    if batch.enabled and not ollama:
+        raise Error("Batch serving is admitted on the Ollama surface only")
+    if batch.enabled and plan.profile != "gemma4":
+        raise Error("Batch serving is admitted only for the gemma4 profile")
     if prefill_batch == 4 and (plan.profile != "llama3" or plan.variant != "llama3-3B"):
         raise Error("Four-token prefill is admitted only for the exercised 3B profile")
     if token_limit >= plan.context_length:
@@ -790,7 +1044,10 @@ def dispatch_native_serve(args: List[String]) raises:
         var session = Llama3CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, prefill_batch)
         serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, llama3_memory_plan(Int(model_size), plan.context_length, session.profile, session.prefill_batch).device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, session.prefill_batch)
     else:
-        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a, mmvq, lut, flash, spec)
-        serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
+        var session = Gemma4CUDASession(model_path, plan.context_length, device, reserve, sampling, prefix_cache, 0, dp4a, mmvq, lut, flash, spec, batch)
+        if batch.enabled:
+            serve_batched_gemma4(session, port, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, model_info, model_store, plan.memory.device_bytes, sampling, effective.system, effective.has_system, batch.size)
+        else:
+            serve_loaded(session, port, key, plan.profile, plan.context_length, token_limit, timeout_ms, io_timeout_ms, interrupts.fd, ollama, model_info, model_store, resolved.from_catalog, plan.memory.device_bytes, sampling, effective.system, effective.has_system, queue_limit, queue_timeout_ms, prefix_cache, 1)
     _ = interrupts
     _ = blob_lease
