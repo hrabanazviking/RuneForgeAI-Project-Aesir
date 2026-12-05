@@ -15,9 +15,16 @@ greedy sampling (temperature 0, repetition penalty 1), no boolean
 grammar, no image span, and the dp4a/mmvq/lut approximation paths
 off -- under any other configuration the session takes the plain
 forward path verbatim. Spec: on|off[,k=3|7|15] -- k caps the draft
-length (default 7). DEFAULT OFF until the S-1 losslessness gate
-certifies it; the ship commit flips the default if the gate is
-green, with --spec off retained as the escape hatch.
+length (default 3, the measured-best operating point: at k=7 the
+launch-bound verify tile costs ~4.4 token-times per round and eats
+the acceptance gain; at k=3 an acceptance-rich greedy extraction
+gains ~1.20x decode while acceptance-poor turns mute themselves
+to the plain path within 8 rounds). SHIP STATE: the S-1 gate
+certified LOSSLESSNESS (bit-exact verify at all depths, byte-
+identical greedy output spec-on vs spec-off, pack identical to
+Checkpoint 3), but decode on the production-shaped measures was
+flat, so the default remains OFF per the slice's ship terms;
+--spec on is the opt-in for greedy extraction workloads.
 """
 
 
@@ -25,7 +32,7 @@ struct SpecConfig(Copyable, ImplicitlyCopyable):
     var enabled: Bool
     var max_draft: Int
 
-    def __init__(out self, enabled: Bool = False, max_draft: Int = 7):
+    def __init__(out self, enabled: Bool = False, max_draft: Int = 3):
         self.enabled = enabled
         self.max_draft = max_draft
 

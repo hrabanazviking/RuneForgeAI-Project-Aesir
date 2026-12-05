@@ -157,6 +157,61 @@ def cache_kernel(a: Floats, kv: Floats, key_arg: Int64, value_arg: Int64, offset
         kv.unsafe_store(offset + capacity * width + slot * width + i, a.unsafe_load(value + i))
 
 
+def dbg_copy_kernel(a: Floats, dst: Floats, src_off_arg: Int64, dst_off_arg: Int64, n_arg: Int64):
+    var i = Int(global_idx.x)
+    if i < Int(n_arg):
+        dst.unsafe_store(Int(dst_off_arg) + i, a.unsafe_load(Int(src_off_arg) + i))
+
+
+def kv_view_build_kernel(src: Floats, dst: Floats, src_base_arg: Int64, dst_base_arg: Int64, width_arg: Int64, origin_arg: Int64, slots_arg: Int64, capacity_arg: Int64):
+    """Build the verify tile's private KV view from the live ring:
+    view slot j takes ring slot (origin + j) % capacity, so the
+    window of every tile position is one contiguous view range in
+    serial position order, immune to the tile's own later writes."""
+    var width = Int(width_arg)
+    var capacity = Int(capacity_arg)
+    var i = Int(global_idx.x)
+    if i < width:
+        for j in range(Int(slots_arg)):
+            var slot = (Int(origin_arg) + j) % capacity
+            dst.unsafe_store(Int(dst_base_arg) + j * width + i, src.unsafe_load(Int(src_base_arg) + slot * width + i))
+
+
+def kv_scatter_commit_kernel(src: Floats, dst: Floats, src_base_arg: Int64, dst_base_arg: Int64, width_arg: Int64, start_arg: Int64, n_arg: Int64, capacity_arg: Int64):
+    """Commit accepted tile appends into the ring: append slot s
+    (linear) lands at ring slot (start + s) % capacity."""
+    var width = Int(width_arg)
+    var capacity = Int(capacity_arg)
+    var i = Int(global_idx.x)
+    if i < width:
+        for s in range(Int(n_arg)):
+            var slot = (Int(start_arg) + s) % capacity
+            dst.unsafe_store(Int(dst_base_arg) + slot * width + i, src.unsafe_load(Int(src_base_arg) + s * width + i))
+
+
+def kv_tile_slots_kernel(src: Floats, dst: Floats, src_base_arg: Int64, dst_base_arg: Int64, width_arg: Int64, capacity_arg: Int64, start_arg: Int64, dst_start_arg: Int64, n_arg: Int64, dst_stride_arg: Int64, swap_arg: Int64):
+    """S-1 rollback support: copy the sliding-window KV slots a
+    verify tile is about to overwrite (or, swap=1, restore them).
+    The cache-style index is base + (pos % capacity) * width; the
+    scratch-style index is base + (dst_start + s) * dst_stride.
+    Only positions >= capacity hold live window data worth saving;
+    shallower slots are rewritten before any read."""
+    var width = Int(width_arg)
+    var capacity = Int(capacity_arg)
+    var i = Int(global_idx.x)
+    if i < width:
+        for s in range(Int(n_arg)):
+            var pos = Int(start_arg) + s
+            if pos >= capacity:
+                var slot = pos % capacity
+                var cache_idx = Int(src_base_arg) + slot * width + i if Int(swap_arg) == 0 else Int(dst_base_arg) + slot * width + i
+                var scratch_idx = Int(dst_base_arg) + (Int(dst_start_arg) + s) * Int(dst_stride_arg) + i if Int(swap_arg) == 0 else Int(src_base_arg) + (Int(dst_start_arg) + s) * Int(dst_stride_arg) + i
+                if Int(swap_arg) == 0:
+                    dst.unsafe_store(scratch_idx, src.unsafe_load(cache_idx))
+                else:
+                    dst.unsafe_store(cache_idx, src.unsafe_load(scratch_idx))
+
+
 def scores_kernel(a: Floats, kv: Floats, query_arg: Int64, scores_arg: Int64,
                   offset_arg: Int64, capacity_arg: Int64, width_arg: Int64,
                   query_heads_arg: Int64, kv_heads_arg: Int64,

@@ -27,7 +27,7 @@ from core.gemma4_kernels import (
     Bytes, Floats, embedding_kernel, matvec_kernel, norm_kernel,
     element_kernel, rope_kernel, cache_kernel, scores_kernel,
     softmax_kernel, attention_kernel, argmax_kernel,
-    attention_split_kernel, attention_merge_kernel, span_copy_kernel,
+    attention_split_kernel, attention_merge_kernel, span_copy_kernel, kv_tile_slots_kernel, kv_view_build_kernel, kv_scatter_commit_kernel,
 )
 
 # Disjoint regions within the session's device-only activation arena.
@@ -97,6 +97,15 @@ struct Gemma4CUDASession(ControlledTextSession):
     var spec_queue: List[Int]
     var spec_qpos: Int
     var spec_rounds: Int
+    var spec_local_kv: List[Int]
+    var spec_local_widths: List[Int]
+    var spec_output: DeviceBuffer[DType.int32]
+    var spec_host_output: HostBuffer[DType.int32]
+    var spec_muted: Bool
+    var spec_turn_rounds: Int
+    var spec_turn_accepted: Int
+    var spec_view: DeviceBuffer[DType.float32]
+    var spec_view_offsets: List[Int]
     var spec_accepted: Int
     var spec_proposed: Int
     var lut_coef_bufs: List[DeviceBuffer[DType.float32]]
@@ -144,6 +153,11 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.spec_accepted = 0
         self.spec_proposed = 0
         self.spec_head_ok = False
+        self.spec_local_kv = List[Int]()
+        self.spec_local_widths = List[Int]()
+        self.spec_muted = False
+        self.spec_turn_rounds = 0
+        self.spec_turn_accepted = 0
         self.lut_coef_bufs = List[DeviceBuffer[DType.float32]]()
         self.lut_coef_names = List[String]()
         self.lut_fallbacks = List[String]()
@@ -232,6 +246,26 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.spec_logits = self.context.enqueue_create_buffer[DType.float32](16 * self.profile.vocabulary_size)
         var embd = self.model.tensors["token_embd.weight"]
         self.spec_head_ok = (embd.kind == 12 or embd.kind == 13 or embd.kind == 14) and embd.columns % 256 == 0
+        # S-1 rollback scratch: one 32-slot region (stride 512) per
+        # distinct sliding-window KV layer, K half then V half.
+        for layer in range(self.profile.layer_count):
+            if self.profile.is_local(layer) and self.profile.owns_kv(layer):
+                var kl = self.profile.kv_layer(layer)
+                var seen = False
+                for x in self.spec_local_kv:
+                    if x == kl:
+                        seen = True
+                if not seen:
+                    self.spec_local_kv.append(kl)
+                    self.spec_local_widths.append(self.profile.head_dim(layer) * self.profile.kv_heads)
+        self.spec_output = self.context.enqueue_create_buffer[DType.int32](16)
+        self.spec_host_output = self.context.enqueue_create_host_buffer[DType.int32](16)
+        var view_total = 0
+        self.spec_view_offsets = List[Int]()
+        for li in range(len(self.spec_local_kv)):
+            self.spec_view_offsets.append(view_total)
+            view_total += (512 + 16) * self.spec_local_widths[li] * 2
+        self.spec_view = self.context.enqueue_create_buffer[DType.float32](view_total)
         # One initial upload. No layer weights or KV are staged through the CPU
         # during prefill or decoding. The staging allocation dies after sync.
         var staging_bytes = upload_cuda_bytes(self.context, self.weights,
@@ -741,6 +775,28 @@ struct Gemma4CUDASession(ControlledTextSession):
             if tokens[t] < 0 or tokens[t] >= self.profile.vocabulary_size:
                 raise Error("Verify token exceeds vocabulary")
         self.healthy = False
+        # S-1 KV view (the deep-context fix): local (sliding-window)
+        # layers attend through a tile-private view -- [the live ring
+        # rotated into serial position order][this tile's appends] --
+        # instead of the ring itself. With layer-major processing, a
+        # shared-KV local layer reads the ring AFTER the owner layer
+        # wrote every tile position into it, so an early tile
+        # position's window would already hold later positions' K/V
+        # in its oldest slots (first divergence: layer 15, the first
+        # shared local layer, at depth > 512). In the view, every
+        # position's window is one contiguous range in serial order
+        # and the live ring is touched only by spec_kv_commit for
+        # accepted positions; a rejected tile leaves no trace.
+        var view_origin = self.position - 512 if self.position >= 512 else 0
+        var kvp = self.kv()
+        var vwp = Floats(unsafe_from_address=Int(self.spec_view.unsafe_ptr()))
+        for li in range(len(self.spec_local_kv)):
+            var koff = self.kv_offsets[self.spec_local_kv[li]]
+            var wloc = self.spec_local_widths[li]
+            var vbase = self.spec_view_offsets[li]
+            var vcap = 512 + n
+            self.context.enqueue_function[kv_view_build_kernel](kvp, vwp, Int64(koff), Int64(vbase), Int64(wloc), Int64(view_origin), Int64(512), Int64(512), grid_dim=(wloc + 127) // 128, block_dim=128)
+            self.context.enqueue_function[kv_view_build_kernel](kvp, vwp, Int64(koff + 512 * wloc), Int64(vbase + vcap * wloc), Int64(wloc), Int64(view_origin), Int64(512), Int64(512), grid_dim=(wloc + 127) // 128, block_dim=128)
         var hidden = self.profile.hidden_size
         var ple_width = self.profile.layer_count * self.profile.per_layer_input_size
         for t in range(n):
@@ -763,6 +819,15 @@ struct Gemma4CUDASession(ControlledTextSession):
             var freq_base = Float32(10000 if local else 1000000)
             var kv_layer = self.profile.kv_layer(layer)
             var kv_offset = self.kv_offsets[kv_layer]
+            var attn_base = kv_offset
+            var attn_cap = capacity
+            var attn_kv = self.kv()
+            if local:
+                attn_kv = vwp
+                for li2 in range(len(self.spec_local_kv)):
+                    if self.spec_local_kv[li2] == kv_layer:
+                        attn_base = self.spec_view_offsets[li2]
+                attn_cap = 512 + n
             for t in range(n):
                 var base = t * self.stride
                 self.norm(prefix + "attn_norm.weight", base + X, base + N, hidden)
@@ -782,35 +847,47 @@ struct Gemma4CUDASession(ControlledTextSession):
                     self.norm(prefix + "attn_k_norm.weight", base + K, base + K, width, self.profile.kv_heads)
                     self.norm("", base + V, base + V, width, self.profile.kv_heads)
                     self.context.enqueue_function[rope_kernel](self.w(), self.a(), Int64(base + K), Int64(width), Int64(self.profile.kv_heads), Int64(position), freq_base, Int64(factors), grid_dim=(kv_width // 2 + 127) // 128, block_dim=128)
-                    self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(base + K), Int64(base + V), Int64(kv_offset), Int64(capacity), Int64(kv_width), Int64(position), grid_dim=(kv_width + 127) // 128, block_dim=128)
             for t in range(n):
                 var base = t * self.stride
                 var position = self.position + t
-                var count = min(position + 1, capacity)
-                var start_pos = position + 1 - count
+                if self.profile.owns_kv(layer):
+                    # The cache write for THIS position lands immediately
+                    # before its attention -- never batched ahead. Local
+                    # layers write into the tile's private view (append
+                    # slot 512 + (position - start)); global layers write
+                    # the live cache directly (unique linear slots and
+                    # causal reads, so in-loop serial order suffices).
+                    var kvw = width * self.profile.kv_heads
+                    if local:
+                        self.context.enqueue_function[cache_kernel](self.a(), vwp, Int64(base + K), Int64(base + V), Int64(attn_base), Int64(attn_cap), Int64(kvw), Int64(position - view_origin), grid_dim=(kvw + 127) // 128, block_dim=128)
+                    else:
+                        self.context.enqueue_function[cache_kernel](self.a(), self.kv(), Int64(base + K), Int64(base + V), Int64(kv_offset), Int64(capacity), Int64(kvw), Int64(position), grid_dim=(kvw + 127) // 128, block_dim=128)
+                var attn_pos = position - view_origin if local else position
+                var count = min(attn_pos + 1, capacity)
+                var start_pos = attn_pos + 1 - count
                 if self.flash.enabled and not local and count >= 64:
                     var fsplits = flash_split_count(width, count)
                     if width == 256:
-                        self.context.enqueue_function[flash_attention_kernel[256]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                        self.context.enqueue_function[flash_attention_kernel[256]](self.a(), attn_kv, Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(attn_cap), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
                     else:
-                        self.context.enqueue_function[flash_attention_kernel[512]](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
+                        self.context.enqueue_function[flash_attention_kernel[512]](self.a(), attn_kv, Int64(base + Q), Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(attn_cap), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(fsplits), grid_dim=(self.profile.attention_heads * fsplits * 32 + 127) // 128, block_dim=128)
                     self.context.enqueue_function[flash_combine_kernel](self.a(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(fsplits), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
                 elif self.flash.enabled and local and count >= 64:
-                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[scores_kernel](self.a(), attn_kv, Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
                     self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
                     comptime LSPLITS = 32
-                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * LSPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_split_kernel](self.a(), attn_kv, Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * LSPLITS * width + 127) // 128, block_dim=128)
                     self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(LSPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
                 elif not local and count >= 1024:
-                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[scores_kernel](self.a(), attn_kv, Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
                     self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
                     comptime SPLITS = 32
-                    self.context.enqueue_function[attention_split_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(self.partials_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_split_kernel](self.a(), attn_kv, Int64(self.scores_offset), Int64(self.partials_offset), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), Int64(SPLITS), grid_dim=(self.profile.attention_heads * SPLITS * width + 127) // 128, block_dim=128)
                     self.context.enqueue_function[attention_merge_kernel](self.a(), Int64(self.partials_offset), Int64(base + ATT), Int64(width), Int64(self.profile.attention_heads), Int64(SPLITS), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
                 else:
-                    self.context.enqueue_function[scores_kernel](self.a(), self.kv(), Int64(base + Q), Int64(self.scores_offset), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[scores_kernel](self.a(), attn_kv, Int64(base + Q), Int64(self.scores_offset), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * count * 32 + 127) // 128, block_dim=128)
                     self.context.enqueue_function[softmax_kernel](self.a(), Int64(self.scores_offset), Int64(count), Int64(self.profile.attention_heads), grid_dim=(self.profile.attention_heads * 32 + 127) // 128, block_dim=128)
-                    self.context.enqueue_function[attention_kernel](self.a(), self.kv(), Int64(self.scores_offset), Int64(base + ATT), Int64(kv_offset), Int64(capacity), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
+                    self.context.enqueue_function[attention_kernel](self.a(), attn_kv, Int64(self.scores_offset), Int64(base + ATT), Int64(attn_base), Int64(attn_cap), Int64(width), Int64(self.profile.attention_heads), Int64(self.profile.kv_heads), Int64(start_pos), Int64(count), grid_dim=(self.profile.attention_heads * width + 127) // 128, block_dim=128)
             self.project_tile_n(prefix + "attn_output.weight", ATT, TEMP, n)
             for t in range(n):
                 var base = t * self.stride
@@ -848,10 +925,11 @@ struct Gemma4CUDASession(ControlledTextSession):
             self.context.enqueue_function[element_kernel](self.w(), sl, Int64(4), Int64(off), Int64(0), Int64(off), Int64(vocab), Float32(30), grid_dim=(vocab + 127) // 128, block_dim=128)
         var preds = List[Int]()
         for t in range(n):
-            self.sampler.select(sl, t * vocab, self.output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), vocab, -1, -1)
-            self.context.enqueue_copy(self.host_output, self.output)
-            self.context.synchronize()
-            var r = Int(self.host_output[0])
+            self.sampler.select(sl, t * vocab, self.spec_output.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]().unsafe_offset(t), vocab, -1, -1)
+        self.context.enqueue_copy(self.spec_host_output, self.spec_output)
+        self.context.synchronize()
+        for t in range(n):
+            var r = Int(self.spec_host_output[t])
             if r < 0 or r >= vocab:
                 raise Error("Verify tile produced non-finite logits")
             preds.append(r)
@@ -860,6 +938,27 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.position += n
         self.healthy = True
         return preds^
+
+    def spec_kv_commit(mut self, start_position: Int, keep: Int, n: Int) raises:
+        """Scatter the accepted tile appends (the first `keep` of the
+        tile's n positions) from the private KV view into the live
+        sliding-window rings. Rejected positions never touch the
+        ring, so rollback needs no restore at all: the view is
+        rebuilt from the ring on the next tile."""
+        if keep <= 0:
+            return
+        var kvp = self.kv()
+        var vwp = Floats(unsafe_from_address=Int(self.spec_view.unsafe_ptr()))
+        var vcap = 512 + n
+        # Append slot of tile index 0 in the view: the view origin is
+        # start-512 at depth, else 0 (appends then begin at `start`).
+        var aoff = 512 if start_position >= 512 else start_position
+        for li in range(len(self.spec_local_kv)):
+            var koff = self.kv_offsets[self.spec_local_kv[li]]
+            var wloc = self.spec_local_widths[li]
+            var vbase = self.spec_view_offsets[li]
+            self.context.enqueue_function[kv_scatter_commit_kernel](vwp, kvp, Int64(vbase + aoff * wloc), Int64(koff), Int64(wloc), Int64(start_position), Int64(keep), Int64(512), grid_dim=(wloc + 127) // 128, block_dim=128)
+            self.context.enqueue_function[kv_scatter_commit_kernel](vwp, kvp, Int64(vbase + vcap * wloc + aoff * wloc), Int64(koff + 512 * wloc), Int64(wloc), Int64(start_position), Int64(keep), Int64(512), grid_dim=(wloc + 127) // 128, block_dim=128)
 
     def spec_drafts(self, anchor: Int) -> List[Int]:
         """Prompt-lookup drafts: continuation of the most recent
@@ -897,7 +996,7 @@ struct Gemma4CUDASession(ControlledTextSession):
         via one speculation round when engaged, else the plain
         forward verbatim. Accepted verified tokens queue behind the
         returned pending in spec_queue (all already committed)."""
-        if not self.spec.enabled or not self.spec_head_ok or not self.sampler.config.plain_greedy() or self.boolean_grammar.active or self.span_active or self.dp4a.enabled or self.mmvq.enabled or self.lut.enabled:
+        if not self.spec.enabled or self.spec_muted or not self.spec_head_ok or not self.sampler.config.plain_greedy() or self.boolean_grammar.active or self.span_active or self.dp4a.enabled or self.mmvq.enabled or self.lut.enabled:
             return self.forward(token, self.generated_tokens < self.max_new_tokens)
         var remaining = self.max_new_tokens - self.generated_tokens
         if remaining <= 0:
@@ -931,12 +1030,21 @@ struct Gemma4CUDASession(ControlledTextSession):
         if a + 1 > remaining:
             a = remaining - 1
         var keep = a + 1
+        self.spec_kv_commit(start_position, keep, k + 1)
         self.position = start_position + keep
         for _ in range(k + 1 - keep):
             _ = self.committed_tokens.pop()
         self.spec_rounds += 1
         self.spec_accepted += a
         self.spec_proposed += k
+        self.spec_turn_rounds += 1
+        self.spec_turn_accepted += a
+        if self.spec_turn_rounds >= 8 and self.spec_turn_accepted * 5 < self.spec_turn_rounds * 6:
+            # Adaptive admission (Cadence-shaped): mean accepted
+            # drafts per round under 1.2 means the verify tile costs
+            # more than the tokens it buys on this traffic; mute
+            # speculation for the rest of the turn (plain path).
+            self.spec_muted = True
         self.spec_queue.clear()
         self.spec_qpos = 0
         for j in range(1, a + 1):
@@ -1174,6 +1282,9 @@ struct Gemma4CUDASession(ControlledTextSession):
         self.decoder = RuneStreamDecoder()
         self.spec_queue.clear()
         self.spec_qpos = 0
+        self.spec_muted = False
+        self.spec_turn_rounds = 0
+        self.spec_turn_accepted = 0
         self.control.start()
         var reuse = 0
         self.reused_prompt_tokens = 0

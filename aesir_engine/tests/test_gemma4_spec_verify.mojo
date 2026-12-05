@@ -21,6 +21,7 @@ DeviceContext in one process deadlocks on this stack):
                               position + committed stream).
 """
 from std.sys import argv
+from std.ffi import external_call
 from std.math import isfinite
 from core.gemma4_cuda import Gemma4CUDASession
 from core.flash_config import FlashConfig
@@ -142,7 +143,9 @@ def run_verify(path: String, flash_on: Bool, in_path: String) raises:
     var tile1 = List[Int]()
     for j in range(8):
         tile1.append(gen[j])
+    var start1 = sver.position
     var preds = sver.verify_tile(tile1, 8)
+    sver.spec_kv_commit(start1, 8, 8)
     sver.context.enqueue_copy(spec_stage, sver.spec_logits)
     sver.context.synchronize()
     for j in range(8):
@@ -155,7 +158,9 @@ def run_verify(path: String, flash_on: Bool, in_path: String) raises:
     var tile2 = List[Int]()
     for j in range(4):
         tile2.append(gen[8 + j])
+    var start2 = sver.position
     var preds2 = sver.verify_tile(tile2, 4)
+    sver.spec_kv_commit(start2, 4, 4)
     sver.context.enqueue_copy(spec_stage, sver.spec_logits)
     sver.context.synchronize()
     for j in range(4):
@@ -171,7 +176,9 @@ def run_verify(path: String, flash_on: Bool, in_path: String) raises:
     var tile3 = List[Int]()
     for j in range(8):
         tile3.append(gen[12 + j])
+    var start3 = sver.position
     _ = sver.verify_tile(tile3, 8)
+    sver.spec_kv_commit(start3, 7, 8)
     sver.position -= 1
     _ = sver.committed_tokens.pop()
     if sver.position != n_committed or len(sver.committed_tokens) != n_committed:
@@ -191,5 +198,142 @@ def main() raises:
         run_serial(args[1], flash_on, args[4])
     elif args[2] == "verify":
         run_verify(args[1], flash_on, args[4])
+    elif args[2] == "specgen_on":
+        run_specgen(args[1], True, args[4])
+    elif args[2] == "specgen_on_k3":
+        run_specgen(args[1], True, args[4], 3)
+    elif args[2] == "specgen_off":
+        run_specgen(args[1], False, args[4])
+    elif args[2] == "deep_serial":
+        run_deep_serial(args[1], args[4], 520)
+    elif args[2] == "deep_verify":
+        run_deep_verify(args[1], args[4], 520)
+    elif args[2] == "deep4_serial":
+        run_deep_serial(args[1], args[4], 400)
+    elif args[2] == "deep4_verify":
+        run_deep_verify(args[1], args[4], 400)
     else:
         raise Error("mode must be serial or verify")
+
+
+def deep_tokens(count: Int) -> List[Int]:
+    var toks = List[Int]()
+    var pat = [236764, 669, 3823, 8864, 37423, 1024, 506, 31770]
+    for i in range(count):
+        toks.append(pat[i % 8])
+    return toks^
+
+
+def run_deep_serial(path: String, out_path: String, depth: Int) raises:
+    var vocab = 262144
+    var s = Gemma4CUDASession(path, 8192, flash=FlashConfig(False), spec=SpecConfig(True))
+    s.restore_conversation(deep_tokens(depth), 0)
+    var staging = s.context.enqueue_create_host_buffer[DType.float32](s.scores_offset + s.profile.attention_heads * s.context_length)
+    var data = List[UInt8]()
+    push_i32(data, 24)
+    push_i32(data, 0)
+    var pending = s.forward(1234, True)
+    var ids = List[Int]()
+    for step in range(24):
+        ids.append(pending)
+        s.context.enqueue_copy(staging, s.activations)
+        s.context.synchronize()
+        for v in range(vocab):
+            push_f32(data, staging[s.logits_offset + v])
+        if step < 23:
+            pending = s.forward(pending, True)
+    var out = List[UInt8]()
+    push_i32(out, 24)
+    push_i32(out, len(s.committed_tokens))
+    for t in ids:
+        push_i32(out, t)
+    for b in data[8:]:
+        out.append(b)
+    write_all(out_path, out)
+    print("DEEP SERIAL DONE depth", depth)
+
+
+def run_deep_verify(path: String, in_path: String, depth: Int) raises:
+    var vocab = 262144
+    var data = read_all(in_path)
+    var n_gen = get_i32(data, 0)
+    var gen = List[Int]()
+    for i in range(n_gen):
+        gen.append(get_i32(data, 8 + 4 * i))
+    var rows_off = 8 + 4 * n_gen
+    var s = Gemma4CUDASession(path, 8192, flash=FlashConfig(False), spec=SpecConfig(True))
+    s.restore_conversation(deep_tokens(depth), 0)
+    var pending = s.forward(1234, True)
+    if pending != gen[0]:
+        raise Error("deep anchor diverged")
+    var anchor_stage = s.context.enqueue_create_host_buffer[DType.float32](s.scores_offset + s.profile.attention_heads * s.context_length)
+    s.context.enqueue_copy(anchor_stage, s.activations)
+    s.context.synchronize()
+    for v in range(vocab):
+        if anchor_stage[s.logits_offset + v] != get_f32(data, rows_off + 4 * v):
+            raise Error("anchor row differs (state after restore diverges, tile innocent)")
+    print("ANCHOR ROW EXACT depth", depth)
+    var spec_stage = s.context.enqueue_create_host_buffer[DType.float32](16 * vocab)
+    var tile = List[Int]()
+    for j in range(8):
+        tile.append(gen[j])
+    var tstart = s.position
+    var preds = s.verify_tile(tile, 8)
+    s.spec_kv_commit(tstart, 8, 8)
+    s.context.enqueue_copy(spec_stage, s.spec_logits)
+    s.context.synchronize()
+    for j in range(8):
+        for v in range(vocab):
+            if spec_stage[j * vocab + v] != get_f32(data, rows_off + 4 * ((j + 1) * vocab + v)):
+                raise Error("deep tile row " + String(j) + " logit " + String(v) + " differs at depth " + String(depth))
+        if preds[j] != gen[j + 1]:
+            raise Error("deep tile pred " + String(j) + " differs")
+    print("DEEP TILE EXACT depth", depth)
+    var tile2 = List[Int]()
+    for j in range(8):
+        tile2.append(gen[8 + j])
+    var start_pos = s.position
+    _ = s.verify_tile(tile2, 8)
+    s.spec_kv_commit(start_pos, 3, 8)
+    s.position = start_pos + 3
+    for _ in range(5):
+        _ = s.committed_tokens.pop()
+    var after = s.forward(gen[8 + 3], True)
+    s.context.enqueue_copy(anchor_stage, s.activations)
+    s.context.synchronize()
+    for v in range(vocab):
+        if anchor_stage[s.logits_offset + v] != get_f32(data, rows_off + 4 * ((8 + 3 + 1) * vocab + v)):
+            raise Error("post-rollback row logit " + String(v) + " differs (restore unsound at depth)")
+    if after != gen[8 + 3 + 1]:
+        raise Error("post-rollback prediction differs")
+    print("PASS deep: tile exact at depth", depth, ", rollback restore sound")
+
+
+def read_text(path: String) raises -> String:
+    var data = read_all(path)
+    var out = String("")
+    for b in data:
+        out += chr(Int(b))
+    return out^
+
+
+def run_specgen(path: String, spec_on: Bool, prefix: String, kmax: Int = 7) raises:
+    var system = read_text(prefix + ".system")
+    var user = read_text(prefix + ".user")
+    var s = Gemma4CUDASession(path, 8192, flash=FlashConfig(True), spec=SpecConfig(spec_on, kmax))
+    var t0 = monotonic_ns()
+    s.begin_turn(user, system, 4096)
+    var chunks = 0
+    while s.generating and chunks < 20000:
+        _ = s.next_chunk()
+        chunks += 1
+    var dt = Float64(monotonic_ns() - t0) / 1e9
+    print("SPECGEN spec_on=", spec_on, "generated", s.generated_tokens, "wall_s", dt, "rounds", s.spec_rounds, "accepted", s.spec_accepted, "proposed", s.spec_proposed, "muted", s.spec_muted)
+
+
+
+def monotonic_ns() raises -> Int:
+    var ts = InlineArray[Int64, 2](fill=0)
+    if external_call["clock_gettime", Int32](Int32(1), ts.unsafe_ptr()) != 0:
+        raise Error("clock")
+    return Int(ts[0]) * 1000000000 + Int(ts[1])
