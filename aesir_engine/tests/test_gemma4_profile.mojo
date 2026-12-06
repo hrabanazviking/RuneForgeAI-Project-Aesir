@@ -38,3 +38,22 @@ def test_gemma4_profiles() raises:
         rejected = True
     if not rejected:
         raise Error("Gemma 4 E2B oversized context was accepted")
+
+
+def test_gemma4_diet_accounting() raises:
+    # Admission-fix contract (2026-12-06): a plan built on the
+    # device-resident weights the VRAM diet produces charges the
+    # device exactly the host-resident PLE span less than the same
+    # plan built on the raw file size; KV and activation accounting
+    # are untouched. Numbers are the E4B heretic's real spans
+    # (file 5,335,286,336 B; PLE 2,312,110,080 B; device weights
+    # 3,023,176,256 B, as printed by the session banner).
+    var e4b = gemma4_e4b_profile()
+    var full = gemma4_profile_memory_plan(5335286336, 8192, e4b)
+    var diet = gemma4_profile_memory_plan(5335286336 - 2312110080, 8192, e4b)
+    if diet.weights_bytes != 3023176256:
+        raise Error("Gemma 4 E4B diet device weights drifted")
+    if full.device_bytes - diet.device_bytes != 2312110080:
+        raise Error("Gemma 4 diet plan must charge exactly the PLE span less")
+    if full.kv_bytes != diet.kv_bytes or full.activation_bytes != diet.activation_bytes:
+        raise Error("Gemma 4 diet plan changed KV or activation accounting")

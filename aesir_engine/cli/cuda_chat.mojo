@@ -299,7 +299,7 @@ def cuda_chat_turn(mut session: Gemma4CUDASession, prompt: String, system: Strin
 
 
 def render_tui(mut dashboard: AesirTUIDashboard, session: Gemma4CUDASession, model: String, speed: Float64, transcript: ChatTranscript) raises:
-    var memory = gemma4_profile_memory_plan(Int(session.model.source.file_size), session.context_length, session.profile)
+    var memory = gemma4_profile_memory_plan(Int(session.model.source.file_size) - session.diet_ple_bytes, session.context_length, session.profile)
     dashboard.update_observation(
         model, "Gemma 4 " + session.profile.name + " / CUDA", Float64(memory.device_bytes) / 1048576.0,
         speed, 1, "native explicit buffers + session counters", monotonic_milliseconds(), session.position, session.context_length,
@@ -549,7 +549,7 @@ def _dispatch_cuda_chat(
             sampling, seen, requested_context, requested_max_tokens, system, config_sampling)
         var selection = choose_native_cuda_plan(
             resolved.path, selection_profile, effective.context,
-            device_index, reserve_bytes,
+            device_index, reserve_bytes, diet=diet,
         )
         var detected = selection.plan.copy()
         device_index = selection.device_index

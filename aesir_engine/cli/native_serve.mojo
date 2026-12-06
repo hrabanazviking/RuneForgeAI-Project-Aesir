@@ -778,7 +778,7 @@ def dispatch_native_serve(args: List[String]) raises:
     var modelfile = resolved.modelfile_content
     var interrupts = ChatInterrupts(True)
     var selection = choose_native_cuda_plan(
-        model_path, profile, context, device, reserve
+        model_path, profile, context, device, reserve, diet=diet
     )
     var plan = selection.plan.copy()
     if prefill_batch == 4 and (plan.profile != "llama3" or plan.variant != "llama3-3B"):

@@ -4,7 +4,7 @@ from std.math import sqrt
 from loader.packed_gguf import PackedGGUF
 from loader.gemma4_tokenizer import Gemma4Tokenizer
 from loader.tokenizer import RuneStreamDecoder
-from core.gemma4_profile import Gemma4Profile, gemma4_profile_for, validate_gemma4
+from core.gemma4_profile import Gemma4Profile, gemma4_profile_for, validate_gemma4, gemma4_diet_host_resident_bytes
 from core.inference_memory import gemma4_profile_memory_plan
 from core.cuda_sampling import NativeCUDASampler
 from core.cuda_upload import upload_cuda_bytes, upload_cuda_bytes_at
@@ -207,7 +207,7 @@ struct Gemma4CUDASession(ControlledTextSession):
                 raise Error("vram-diet: model carries no per_layer_token_embd.weight lookup tensor")
             var ple = self.model.tensors["per_layer_token_embd.weight"]
             self.diet_ple_offset = ple.offset
-            self.diet_ple_bytes = ple.byte_count
+            self.diet_ple_bytes = gemma4_diet_host_resident_bytes(self.model, self.diet)
             var names = List[String]()
             for key in self.model.tensors.keys():
                 names.append(key)

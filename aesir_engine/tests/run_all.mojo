@@ -46,7 +46,7 @@ from tests.test_cuda_chat_admission import (
 )
 from tests.test_native_planning import test_host_memory_observations, test_native_memory_counts, test_native_memory_rejection, test_native_device_selection, test_automatic_context_sequence, test_native_planning_cli_rejection
 from tests.test_text_admission import test_persisted_text_admission
-from tests.test_gemma4_profile import test_gemma4_profiles
+from tests.test_gemma4_profile import test_gemma4_profiles, test_gemma4_diet_accounting
 from tests.test_model_registry import test_model_architecture_registry
 from tests.test_inference import (
     test_iq_embedding_lookup,
@@ -2523,6 +2523,7 @@ def main() raises:
     run_case(ledger, "local_service.socketpair_framing", test_socketpair_request_transport)
     run_case(ledger, "local_service.transport_adversarial", test_request_transport_adversarial)
     run_case(ledger, "native.gemma4_profiles", test_gemma4_profiles)
+    run_case(ledger, "native.gemma4_diet_accounting", test_gemma4_diet_accounting)
     run_case(ledger, "native.model_registry", test_model_architecture_registry)
     # Keep this final: Mojo 1.0.0 runtime crashes when another file-system-heavy
     # test runs after this caught-error adversarial path in the same process.

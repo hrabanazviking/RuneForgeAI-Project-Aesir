@@ -5,8 +5,9 @@ does not own tensors, CUDA resources, tokenization state, or generation loops.
 """
 from loader.packed_gguf import PackedGGUF
 from loader.chat_template import RuneChatTemplate, NativeTokenizerSelection
-from core.gemma4_profile import gemma4_profile_for, validate_gemma4
+from core.gemma4_profile import gemma4_profile_for, validate_gemma4, gemma4_diet_host_resident_bytes
 from core.dense_gqa_profile import dense_gqa_profile_for, validate_dense_gqa
+from core.vram_diet_config import VramDietConfig
 from core.inference_memory import InferenceMemoryPlan, gemma4_profile_memory_plan, llama3_memory_plan
 
 
@@ -382,7 +383,7 @@ struct ModelArchitectureRegistry:
             if result.native_profile == "gemma4":
                 var profile = gemma4_profile_for(model)
                 validate_gemma4(model, profile, context)
-                var gemma_memory = gemma4_profile_memory_plan(Int(model.source.file_size), context, profile)
+                var gemma_memory = gemma4_profile_memory_plan(Int(model.source.file_size) - gemma4_diet_host_resident_bytes(model, VramDietConfig()), context, profile)
                 result.estimated_vram_bytes = gemma_memory.device_bytes
             else:
                 var llama_profile = dense_gqa_profile_for(model)

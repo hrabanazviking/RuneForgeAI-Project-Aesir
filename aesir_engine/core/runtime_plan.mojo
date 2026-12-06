@@ -1,10 +1,11 @@
 """Model admission and observed single-device selection for native sessions."""
 from std.math import max
 from loader.packed_gguf import PackedGGUF
-from core.gemma4_profile import gemma4_profile_for, validate_gemma4
+from core.gemma4_profile import gemma4_profile_for, validate_gemma4, gemma4_diet_host_resident_bytes
 from core.dense_gqa_profile import dense_gqa_profile_for, validate_dense_gqa
 from core.model_registry import ModelArchitectureRegistry
 from core.inference_memory import MemoryFitExplanation, InferenceMemoryPlan, gemma4_profile_memory_plan, llama3_memory_plan
+from core.vram_diet_config import VramDietConfig
 from core.cuda_gate import CUDAGate
 from core.mimir_well import HardwareDiscoveryResult
 
@@ -15,7 +16,7 @@ struct NativeModelPlan(Copyable):
     var context_length: Int
     var memory: InferenceMemoryPlan
 
-    def __init__(out self, path: String, requested_profile: String = "auto", context_length: Int = 0) raises:
+    def __init__(out self, path: String, requested_profile: String = "auto", context_length: Int = 0, diet: VramDietConfig = VramDietConfig()) raises:
         if requested_profile != "auto" and requested_profile != "gemma4" and requested_profile != "llama3" and requested_profile != "qwen3":
             raise Error("Unsupported native model profile")
         var model = PackedGGUF(path)
@@ -50,7 +51,10 @@ struct NativeModelPlan(Copyable):
             if self.context_length == 0:
                 self.context_length = gemma_profile.context_cap
             validate_gemma4(model, gemma_profile, self.context_length)
-            self.memory = gemma4_profile_memory_plan(Int(model.source.file_size), self.context_length, gemma_profile)
+            self.memory = gemma4_profile_memory_plan(
+                Int(model.source.file_size)
+                - gemma4_diet_host_resident_bytes(model, diet),
+                self.context_length, gemma_profile)
 
 
 struct NativeCUDASelection(Copyable):
@@ -162,7 +166,8 @@ def choose_native_cuda(memory: InferenceMemoryPlan, requested_index: Int = -1,
 def choose_native_cuda_plan(path: String, requested_profile: String = "auto",
                             requested_context: Int = 0,
                             requested_index: Int = -1,
-                            reserve_bytes: Int = 268435456) raises -> NativeCUDASelection:
+                            reserve_bytes: Int = 268435456,
+                            diet: VramDietConfig = VramDietConfig()) raises -> NativeCUDASelection:
     """Selects the largest recommended context that observed CUDA memory fits.
 
     An explicit context is never changed. Automatic contexts step down by powers
@@ -172,7 +177,7 @@ def choose_native_cuda_plan(path: String, requested_profile: String = "auto",
         raise Error("Invalid device selection or memory reserve")
     var discovered = CUDAGate.discover_physical_devices()
     discovered.validate()
-    var plan = NativeModelPlan(path, requested_profile, requested_context)
+    var plan = NativeModelPlan(path, requested_profile, requested_context, diet)
     if requested_context != 0:
         var selected = select_planned_cuda_with_fit(
             plan.memory, discovered, requested_index, reserve_bytes
@@ -201,4 +206,4 @@ def choose_native_cuda_plan(path: String, requested_profile: String = "auto",
                     + "choose another device/model or lower --reserve-mib; final_fit="
                     + final_fit_error
                 )
-            plan = NativeModelPlan(path, plan.profile, next_context)
+            plan = NativeModelPlan(path, plan.profile, next_context, diet)

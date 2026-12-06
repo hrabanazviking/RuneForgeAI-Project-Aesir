@@ -1,5 +1,25 @@
 """Validated dimensions and KV ownership for supported dense Gemma 4 profiles."""
 from loader.packed_gguf import PackedGGUF
+from core.vram_diet_config import VramDietConfig
+
+
+def gemma4_diet_host_resident_bytes(model: PackedGGUF, diet: VramDietConfig) raises -> Int:
+    """Bytes of a Gemma 4 model's weights that stay host-resident under
+    the VRAM diet: the per_layer_token_embd lookup table when the diet
+    is enabled and the model carries one, zero otherwise.
+
+    This is the placement the CUDA session itself applies at load
+    (gemma4_cuda), so admission arithmetic built on it charges the
+    device only for bytes that will actually land on it. A model with
+    no PLE tensor reports zero here and keeps the undieted accounting;
+    the session still refuses the diet for such a model at
+    construction, exactly as before.
+    """
+    if not diet.enabled:
+        return 0
+    if "per_layer_token_embd.weight" not in model.tensors:
+        return 0
+    return model.tensors["per_layer_token_embd.weight"].byte_count
 
 
 struct Gemma4Profile(Copyable):
