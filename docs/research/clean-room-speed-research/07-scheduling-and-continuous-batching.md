@@ -278,3 +278,20 @@ lanes, adaptation) should re-enter under a budget, or the system's
 latency is hostage to its own recovery paths. vLLM's all-or-nothing
 allocation is the complementary half of the same wisdom: re-entry is
 budgeted (ninfer) or atomic (vLLM), but never unbounded.
+
+## 11. Deepening: what the timing breakdowns teach
+
+Both Strata and ninfer publish their step timing as structured data
+rather than treating it as profiling exhaust — Strata's
+`STRATA_DECODE_TIMING` splits a window into adapt wait, verify,
+commit/emit, draft, adapt join and other; ninfer's measurement API
+(`begin_measurement`/`end_measurement` as synchronous boundaries on the
+execution thread) and observability snapshots do the same for rounds.
+The scheduling lesson is that a scheduler's *own* cost centres —
+waiting on adaptation, joining helper threads, building membership —
+only become governable when they are named line items. vLLM's async
+scheduling exists precisely because its breakdown showed Python
+scheduling as a line item worth hiding. An engine adopting any
+scheduler from this volume should adopt its breakdown too: budget the
+scheduler's time in the same report that budgets the GPU's, or the
+scheduler will quietly become the bottleneck it was built to remove.

@@ -266,3 +266,22 @@ order, keeps the next round's physical plan exact instead of padded to
 the worst case. It is the speculative echo of the set's recurring theme:
 metadata decisions belong as late as the information allows, and on the
 device side of the host boundary wherever possible.
+
+## 9. Deepening: speculative state in the KV cache
+
+Draft tokens must write KV before they are verified — the verify pass
+attends over them — so every speculative engine temporarily lets
+*uncommitted* tokens occupy its most precious resource. The three
+disciplines compared in §3 (ninfer's valid-column frontier, vLLM's
+truncate-by-count over blocks, Strata's commit-at-window-end) share one
+invariant worth stating as a rule: **rejected drafts must cost no
+copies.** Rollback is always an adjustment of lengths, frontiers or
+validity — never a data movement — because a copy-priced rollback would
+tax exactly the rounds where acceptance was worst. The invariant has a
+corollary for hybrid models: recurrent state cannot be "truncated by
+count", which is why ninfer's GDN replay records (transitions bound to
+a pre-round state, discarded on rejection) exist, and why Strata's
+checkpoints snapshot recurrent state at window boundaries. An engine
+adding speculation to a hybrid model should design its recurrent
+rollback *before* its drafter; the drafter is interchangeable, the
+rollback is architecture.

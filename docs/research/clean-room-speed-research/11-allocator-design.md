@@ -279,3 +279,20 @@ back in known units (blocks, segments) rather than as a heap of
 untracked allocations. An engine that cannot enumerate its allocations
 cannot release them; enumerability, designed in from the start (pools,
 classes, segments), is what these features are built on.
+
+## 12. Deepening: alignment as allocator policy
+
+A small constant recurs across all three trees: **256 bytes**. ninfer
+aligns arena allocations, pool records, KV planes and expert placements
+to 256 by default; Strata's expert placements are 256-byte aligned and
+its `.strata` sections page-aligned; vLLM's block layouts are chosen for
+kernel stride preferences at pool allocation time. Alignment is
+allocator policy, not kernel trivia: it is what makes allocations
+TMA-/DMA-friendly, cacheline-clean, and vector-load-safe *by
+construction*, so no kernel ever pays an alignment branch or a
+misaligned-access penalty. The figure itself is hardware folklore made
+uniform — the largest vector/TMA transaction granularity the targets
+use — and the transferable point is the uniformity: one alignment
+constant, applied at the allocator, inherited by every consumer. An
+engine that lets each subsystem choose its own alignment will spend
+kernel effort re-solving boundary cases forever.
