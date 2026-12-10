@@ -276,3 +276,50 @@ axis. Third, **the kernel is no longer the bottleneck**: in all three
 trees, as much engineering surrounds attention (metadata, buckets,
 append fusion, graph patchability, checkpointable indexer state) as
 inside it — a reader planning attention work should budget accordingly.
+
+## 11. Deepening: three mechanisms that reward a second look
+
+**Context buckets as an attention feature (ninfer).** It is easy to file
+bucketing under "graph plumbing", but in ninfer it reaches into the
+attention kernels themselves: the dense op's visible-key cap is *defined*
+by a bucket (`kCausalAttentionMaximumVisibleKeys =
+context_bucket_tokens(ContextBucket::K256)` in `softmax_attention.h`),
+and QSA/KPool-MLA kernel chains are authored to keep the same node count
+across the K2..M1 bucket range. The bucket is therefore a *kernel-design
+unit*: tile schedules, partition counts and merge shapes are tuned per
+bucket, and a request's frontier selects the smallest covering bucket at
+runtime. The cost — padded work inside a bucket — is bounded by bucket
+granularity; the benefit is that no attention kernel ever faces an
+unseen length. An engine adopting buckets should expect to tune bucket
+boundaries against its real context-length distribution, not copy
+ninfer's.
+
+**Query swizzles and cache locality in the indexer (Strata).** Sparse
+attention's hidden cost is the indexer's own memory pattern: scoring
+requires reading index keys for every candidate block, in an order
+dictated by the selection algorithm rather than by the memory layout.
+Strata's per-family query-layout swizzles (`gfx906_qsa_query_swizzle_probe.cpp`,
+bench `2026-10-11-gfx1100-qsa-scores`) reorder indexer queries so score
+computation reads KV in warp-friendly order — a reminder that in a
+sparse kernel, the *gather* is the kernel, and layout work on the gather
+side pays like arithmetic work on the dense side. The same instinct
+appears in ninfer's block-union (selection layout chosen for the main
+kernel's loads) and in vLLM's MLA sparse kernels' SM90/SM120-specific
+variants. Any engine implementing sparse attention should budget as much
+design time for selection *layout* as for selection *quality*.
+
+**Hierarchical and experimental sparse paths (vLLM).** The corpus notes
+two vLLM subsystems that extend the sparse story beyond per-layer
+selection: `vllm/v1/hisparse/` (hierarchical sparse attention support)
+and the `turboquant_attn.py` / `ultraquant_attn.py` experimental backends
+(quantised-KV attention). Their presence in the tree — behind the same
+backend interface as FlashAttention — demonstrates the registry's real
+value for attention research: a new attention idea becomes a backend
+registration and an A/B comparison, not a fork of the engine. The
+contrast with ninfer/Strata is not that they cannot experiment (their
+per-family kernel trees are experiments that landed), but that their
+experiments are *compiled in* per model/geometry, while vLLM's are
+*runtime-selectable* per deployment. For attention specifically — where
+the best kernel changes with head dim, KV dtype, context regime and
+silicon generation simultaneously — runtime selectability is worth real
+performance in aggregate, paid for with the metadata discipline of §8.

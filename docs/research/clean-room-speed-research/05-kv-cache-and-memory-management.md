@@ -320,3 +320,27 @@ scheduling side of these choices.
 | Recurrent state | Pool records + replay folding | Checkpoint bytes | Mamba manager kind in KV groups |
 | Sizing | Arithmetic planning, refuse at startup | Rule-based budgets from free VRAM | Profiled, `gpu_memory_utilization` + watermark |
 | Pressure | Reclaim → maintain → pause/restore-or-replay | Degrade along tiers | Preempt + recompute |
+
+## 12. Deepening: append/materialise ops and the host-tier copy
+
+Two ninfer op families deserve explicit notice because they are where
+its KV design meets the kernels. The **append** family
+(`include/ninfer/ops/kv_cache_append.h`, `src/ops/kv_cache/append/`,
+`kernels/write/`) is where the persistent codec is applied: incoming
+BF16 K/V rows are quantised into the cache's storage format (per-group
+scales computed and written to the scale planes), rotated where the
+format requires it, and scattered into pages via the offset table. The
+**materialise** family (`include/ninfer/ops/context_kv_materialize.h`,
+`src/ops/kv_cache/context_materialize/`) handles the inverse direction —
+gathering a retained context's pages into the dense layout a
+restore/replay or a different kernel profile needs — as a bulk device
+operation rather than per-page host copies. The pair illustrates a
+general rule for paged systems: *the layout conversions a paging scheme
+makes necessary must themselves be bulk device ops*, or the paging tax
+reappears at every restore boundary. Strata's host-tier design makes the
+complementary point: because its KV layout is identical in the host copy
+and in VRAM (the same choice ninfer makes for its planes — "dense in
+[feature, row, head] order on Device and Host alike"), promotion and
+demotion between tiers are copies, never transcodes. Layout equality
+across tiers is a decision made once, in the geometry headers, that pays
+at every tier crossing for the life of the engine.

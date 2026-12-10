@@ -223,3 +223,46 @@ cost, adapt length, keep drafts out of committed state — rather than as
 reasons to fix K and hope. The transferable lesson for any engine adding
 speculation: **build the measurement and the governor first; the drafter
 is the easy part.**
+
+## 8. Deepening: proposal heads, taps, and the physical route
+
+**The proposal head is a cost dial (ninfer).** ninfer's
+`ProposalHead {Full, Optimized}` choice is easy to skim past and worth
+pausing on: the draft head itself has a cost/quality curve, and the
+engine exposes *two points* on it as a startup choice priced into the
+cost model. A cheaper head proposes worse tokens more cheaply; the
+fitted model decides whether the trade pays at the deployment's batch
+and context regime. Strata's draft-vocab restriction is the same dial on
+a different axis (shrink the head's output projection to a script subset:
++10–26% on matching languages, ~110 MiB saved), and its MTP confidence
+threshold (`--spec-min-p`) is the per-token version — extend the draft
+only while the head is confident. The general principle: **every
+component of the draft path — head size, vocab, depth, source — is a
+dial with a measurable price, and a mature speculative system exposes
+the dials to its governor rather than hard-coding them.**
+
+**Taps: the draft model's eyes (Strata/DFlash2).** Block-diffusion
+drafters do not read the prompt; they read the *target's hidden states*.
+Strata's tap machinery (exposed on Metal as `taps_enable` / `tap_deliver`,
+and in the CUDA DFlash2 path) harvests hidden states from selected
+target layers during the target's forward and conditions the drafter's
+denoising on them. This is why DFlash2's drafts can be good despite the
+drafter being small: the target has already done the understanding; the
+drafter is extrapolating from rich features, not re-deriving them.
+EAGLE's design (vLLM) rests on the identical insight — its head consumes
+target hidden states, with EAGLE-3 widening the tap to multi-layer
+features. Two independent lineages converging on "draft from features,
+not from tokens" is strong evidence it is the right shape for learned
+drafters.
+
+**Choosing the physical route after acceptance (ninfer/DFlash2).** The
+controller note — DFlash2 "finalizes each row in prefix order before
+choosing the physical route" — describes a scheduling subtlety with
+real consequences: after a speculative round, different rows have
+different accepted lengths, hence different frontiers, hence different
+context buckets and state shapes for the *next* round. Choosing each
+row's next graph bucket/kernel shape *after* acceptance, in prefix
+order, keeps the next round's physical plan exact instead of padded to
+the worst case. It is the speculative echo of the set's recurring theme:
+metadata decisions belong as late as the information allows, and on the
+device side of the host boundary wherever possible.

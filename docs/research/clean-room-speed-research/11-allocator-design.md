@@ -246,3 +246,36 @@ contract, a profile, or a stated rule, and make the sizing observable;
 against the tail — the unusual step is a certainty given enough steps.
 An engine following these seven rules will not be fast by itself; an
 engine violating them will not stay fast for long.
+
+## 11. Deepening: occupancy accounting and sleep/wake
+
+**Occupancy as a published quantity (ninfer).** The context pool's
+`ContextPoolOccupancy` accounts reserved, pending-retirement, future,
+and live records *separately*, and the engine exposes structured
+snapshots of engine/request/resource state through its public
+observability API (`Engine::snapshot()`, `include/ninfer/observability/`).
+This is allocator design, not merely monitoring: an allocator whose
+occupancy cannot be decomposed cannot be tuned, and an admission policy
+consulting a `PoolAssessment` is only as honest as the accounting
+beneath it. vLLM's equivalent is the request-level metrics and iteration
+workload tallies (`vllm/v1/metrics/`) that make its scheduling and
+autotuning policies tunable in production; Strata's is the Monitor's
+tier statistics (hit rates, blob counts per tier) that make its memory
+hierarchy legible to its user. The shared rule: **every allocator in
+this set publishes its own state as a product surface** — occupancy,
+peaks, hit rates — because memory policy that cannot be observed cannot
+be improved, only guessed at.
+
+**Sleep/wake: the allocator as a good citizen (vLLM).** vLLM's device
+allocator (`vllm/device_allocator/`) supports sleep/wake: weights can be
+offloaded to CPU and GPU memory released, then restored — enabling one
+GPU to time-share serving with training or other work without a process
+restart. Strata's VRAM elasticity (§5) is the single-user cousin:
+512 MiB segments returned between requests so other GPU programs can
+run. Both are allocator features with a product consequence — the engine
+stops being a memory squatter — and both are only possible because the
+allocators in question *own* their memory completely enough to give it
+back in known units (blocks, segments) rather than as a heap of
+untracked allocations. An engine that cannot enumerate its allocations
+cannot release them; enumerability, designed in from the start (pools,
+classes, segments), is what these features are built on.

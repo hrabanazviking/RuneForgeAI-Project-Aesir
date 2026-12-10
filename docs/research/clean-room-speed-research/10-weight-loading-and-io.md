@@ -248,3 +248,45 @@ before serving, exactly what its load bought and what remains.
 | Pinned discipline | Copy batches, coalescing, pitched row copies | Pin budget + staging ring + reserves | Preallocated pinned input buffers, async H2D |
 | Demand reading | Disk PLE placement | File tier + PLE table never loaded | KV transfer (disaggregated) |
 | Integrity/planning | Manifest+hash per component; StartupReport | SHA-256 downloads; FITS verdicts | Weight checksum; profiled sizing |
+
+## 10. Deepening: reload, verification, and the second-engine problem
+
+**In-place weight reloading (vLLM).** The `reload/` subpackage of
+vLLM's loader system, together with `vllm/distributed/weight_transfer/`,
+supports updating weights *without restarting the engine* — built for
+RL training loops, where a trainer produces new weights and the serving
+engine must adopt them with minimal downtime. The mechanism matters
+beyond RL: it proves the loader is a *runtime subsystem* with a
+well-defined weight-swap boundary, not a startup-only script. Neither
+ninfer nor Strata carries an equivalent in the studied trees (their
+loaders are startup/materialisation systems; Strata's product layer
+offers lazy load / idle unload at process granularity instead). For a
+single-user engine, process-level reload is usually sufficient; for a
+serving fleet, in-place reload is the difference between a weight update
+and an outage.
+
+**Integrity as part of the load path.** All three ecosystems verify
+what they load, at different layers: ninfer's model cards carry a
+manifest + hash per component (and the studied HEAD is itself a commit
+updating an MTP weights manifest and hash — speculative weights are
+versioned artefacts, not afterthoughts); Strata's downloads are
+SHA-256-verified, 16-connection and resumable, and its `.strata` layout
+header *proves* a file's layout before a single tensor is trusted;
+vLLM carries `weight_checksum.py` among its loader utilities. The
+pattern worth copying is Strata's layout proof: structural validation
+(section ids, alignment, ranges, overlap) that *refuses ambiguity*
+before any bytes are interpreted — most loader bugs and several loader
+security issues live in the gap between "parse" and "prove".
+
+**The second-engine problem (vLLM's IPC cache).** `IpcWeightCacheLoader`
+deserves a second look as an I/O design: on a machine running two
+engines (evaluation beside production, or a restart overlap), the second
+engine need not re-read disk at all — weights come from an inter-process
+shared cache. Combined with the sharded-state loader (each rank reads
+only its shard) and the tensorizer loader (streams built for fast
+deserialisation from remote storage), vLLM's registry covers the three
+places weights can come from — disk, network, and a sibling process —
+behind one interface. ninfer's answer to the same space is narrower and
+deeper: one artifact, read by registered batched preads, sliced during
+materialisation. The choice mirrors the engines' worlds: a fleet wants
+sources; a single machine wants one source read perfectly.

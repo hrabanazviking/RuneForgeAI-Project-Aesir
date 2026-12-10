@@ -266,3 +266,50 @@ passes vs authored ops, CUDA graphs vs cached dispatches — the
 differences trace back to substrate (CUDA vs Metal vs PyTorch) and
 binding time (compile vs startup vs runtime), not to any disagreement
 about the costs themselves.
+
+## 9. Deepening: capture failure modes and the drafter graphs
+
+**What breaks capture — and what each engine does about it.** The
+corpus preserves an unusually honest catalogue. ninfer: memset nodes in
+switchable sections trigger Xid 31 faults on native-Linux Blackwell when
+disabled, so capture *rejects* non-kernel/non-memcpy nodes there;
+cooperative kernels are excluded from patchable chains (detected via
+`cudaKernelNodeAttributeCooperative`); `cudaGraphExecUpdate` failures
+(other than OOM) fall back to destroy-and-re-instantiate rather than
+failing the round. vLLM: attention kernels with dynamic metadata
+historically resist capture, hence piecewise graphs; uncapturable
+regions fall back to eager inside "breakable" graphs; changing model,
+parallelism or quantization invalidates the compile/graph cache key *by
+design* rather than risking a stale graph. Strata: the event-poll rule
+(graph completion waits poll a driver event, never spin on memory — the
+Windows display-driver batching measurement, 5.9M spins in 500 ms vs a
+0.021 ms poll, is the kind of platform fact that only survives if
+someone writes it in a header, as Strata did). The meta-lesson: graph
+systems fail at their *edges* (node kinds, metadata, invalidation), and
+the engines that document their edges in source are the ones whose
+graphs stay trustworthy.
+
+**Drafters need graphs too.** A speculative system that captures the
+target's decode but launches its drafter eagerly gives back part of its
+win to launch overhead on the draft path — the draft path is *more*
+launch-sensitive than the target, since its kernels are smaller.
+Strata captures MTP forwards per step count (`prefill_exec_`,
+`round_exec_`, `step_exec_`) and DFlash2 per block size (`exec_`,
+`exec_tree_`); vLLM gives its speculators their own CUDA-graph utilities
+(`dflash/cudagraph.py`, `autoregressive/cudagraph_utils.py`); ninfer
+builds the speculative round's graphs and buffers once at startup
+because K is startup-fixed. Three implementations, one rule: **capture
+the whole round — draft, verify, accept — or the uncaptured seam becomes
+the round's floor.**
+
+**Fusion's second dividend: capture surface.** A fused op is not only
+less traffic; it is *fewer nodes* in every captured graph, fewer
+parameters to patch (ninfer), fewer ladder variants to warm up (vLLM),
+and fewer dispatches to cache (Strata/Metal). Engines planning both
+fusion and capture should sequence fusion first: the graph system
+inherits whatever op granularity the library gives it, and re-capturing
+around a later fusion is pure churn. This ordering — library granularity
+→ capture → patching — is visible in ninfer's tree, where the op
+contracts themselves promise graph properties ("same node count across
+buckets") that only make sense if the library was designed for the graph
+system from the start.

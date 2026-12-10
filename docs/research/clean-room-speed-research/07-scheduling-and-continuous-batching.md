@@ -235,3 +235,46 @@ already tiers everything (Strata). Choosing a preemption policy before
 choosing a state representation gets the causality backwards — the
 representation decides which policies are affordable, and the policy
 should be chosen after.
+
+## 10. Deepening: control work, microbatches, and the recovery budget
+
+**Control membership is a scheduling class of its own (ninfer).** Most
+scheduler descriptions recognise two kinds of work — prefill and decode
+— and smuggle everything else (admission transitions, speculative
+control, state maintenance) into whichever is running. ninfer's third
+membership kind (`build_control_membership`) makes control work a
+first-class, separately budgeted citizen of the round. The consequence
+is subtle but real: control operations cannot be starved by decode
+pressure (they have their own membership pass), and they cannot ambush a
+decode round either (they are bounded by the same round structure). Any
+engine whose "miscellaneous" work — cache maintenance, checkpointing,
+adaptation — runs inside its token loop will eventually discover a
+latency spike with this shape; Strata solves the same problem by moving
+adaptation *between* windows onto a helper thread, and vLLM by compiling
+grammars ahead in the scheduler. Three mechanisms, one rule: **house-
+keeping must have a scheduled home that is not the token path.**
+
+**Microbatching: overlap inside the step (vLLM).** Async scheduling
+overlaps steps; microbatching (`vllm/v1/worker/ubatching.py`,
+`gpu/ubatch_utils.py`, and the pipeline cap `PPMicrobatchCap` in
+`sched/pp_utils.py`) overlaps *within* a step for pipeline/data-parallel
+deployments: a step is split into microbatches so communication for one
+microbatch is in flight while compute for another proceeds. This is the
+scheduler reaching below its own abstraction — the step is no longer
+atomic — and it is only worth its complexity where inter-device
+communication is a first-order cost. For single-device engines (ninfer's
+single-device deployments, Strata, and Aesir's verified profiles) the
+same overlap instinct is better spent at kernel level (PDL, streams,
+CPU/GPU expert overlap) than at scheduler level.
+
+**The recovery budget (ninfer).** A detail worth lifting out of the lane
+scheduler: recovery-pending requests are limited to exactly **1 token**
+per round. A request being restored or replayed back into the resident
+set is, from the other lanes' perspective, a burst of catch-up work
+waiting to happen; capping its per-round consumption converts that burst
+into a bounded tax spread over rounds. It is a one-line policy with a
+general shape — *any* re-entrant work (resumed requests, long-prefill
+lanes, adaptation) should re-enter under a budget, or the system's
+latency is hostage to its own recovery paths. vLLM's all-or-nothing
+allocation is the complementary half of the same wisdom: re-entry is
+budgeted (ninfer) or atomic (vLLM), but never unbounded.

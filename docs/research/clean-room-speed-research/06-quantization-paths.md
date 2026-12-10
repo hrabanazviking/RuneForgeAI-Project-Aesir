@@ -241,3 +241,49 @@ authorship: ninfer's closed zoo and Strata's measured note that an unused
 format instance costs binary size (a Q6_K instance: +19 KB of sm_60 code)
 but zero runtime, versus vLLM's registry absorbing the cost as config
 surface — three different ways of paying for the same breadth.
+
+## 11. Deepening: the prompt-path exception and scale compression
+
+**Why prefill may dequantise when decode must not (Strata).** The fused-
+dequant rule of §3 has one principled exception, and Strata documents it
+most clearly: at prompt scale (thousands of rows), the arithmetic flips.
+A dequantise-to-FP16 pass over an expert's weights costs bytes once, but
+the FP16 result is then consumed by *thousands* of rows through a
+vendor BLAS GEMM running at full tensor-core rate — the dequant cost is
+amortised over the row count, while the fused-KQ alternative pays its
+in-loop dequant on every row-block. Hence `docs/QUANTS.md`'s per-format ×
+per-backend table of prompt paths (FP16-dequant+BLAS, fused-KQ MMQ-style
+with `STRATA_MMQ_KQ` / `STRATA_PF_FUSED_KQ`, or TC-native FP8/FP4/i8),
+and the few-rows rule that routes small chunks back to decode-style
+kernels because a GEMM tile would be mostly padding. The general law:
+**fused dequant wins when each weight byte is read ~once (decode);
+materialised dequant can win when each weight byte is read ~thousands of
+times (prefill) — the crossover is a row-count, and engines should
+compute it, not assume it.** ninfer's shape-specialised tree encodes the
+same law statically (decode shapes T=1..16 get GEMV schedules; prefill
+shapes get GEMM schedules), and vLLM's Marlin (decode-optimised) versus
+CUTLASS/DeepGEMM FP8 (prefill-capable) split reflects it too.
+
+**Compressing the scales themselves (ninfer's CSF32).** Scale planes are
+pure overhead: at group-16 granularity an FP8 scale per 16 values adds
+~6% traffic before any payload. ninfer's CSF32 representation
+(`Csf32ScaleView` in `src/core/weight.h`: bases, nibbles, offsets, page
+bases, and an *exceptions* list) compresses the scale stream itself —
+most scales are predictable from a base plus a small nibble; the few that
+are not are carried as explicit exceptions. This is codebook thinking
+(§5) applied one level up the metadata stack, and it generalises: any
+engine whose formats carry large scale planes (block-FP8 at fine
+granularity, per-row scales on huge matrices) has bytes on the table
+here. The exceptions-list pattern is the honest way to do it — compress
+the common case losslessly-ish, and never let the compression silently
+clip an outlier scale.
+
+**A note on format breadth as an operational cost.** Strata's measured
+observation deserves preservation: adding a Q6_K gate/up kernel instance
+cost +19 KB of sm_60 code and changed expert-cache slot counts by zero —
+format breadth, in a well-factored tree, costs *binary size and test
+surface*, not runtime. vLLM pays the same breadth as config surface
+(every scheme is a registry entry a deployment can select wrongly), and
+ninfer refuses the breadth outright (fifteen formats, closed). An engine
+choosing its position should price all three currencies — binary, test
+surface, and config surface — not just the first.
