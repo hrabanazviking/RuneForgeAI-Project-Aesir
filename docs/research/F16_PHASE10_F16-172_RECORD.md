@@ -1,0 +1,54 @@
+# F16-172 RECORD — The completions door + vision, final check
+
+**Slice:** F16-172 — the standing vision path (/v1/chat/completions) on the resident model must survive the whole campaign's changes. Gate: vision outputs byte-identical to the campaign-start record (F16-097 fixed set). Fidelity: byte-identical.
+**Verdict: GATE FAIL — NOT BANKED.** The photo case is byte-identical to the campaign-start baseline; the red case is not. The red output changed from `OK: Red` (baseline) to `Red` (current integrated tree), deterministically. No gate document was committed and nothing was pushed; branch `yrsa/f16-172-vision-final` remains local at base `ac806793` with a clean worktree and no commits.
+
+## Tree and build
+- Worktree `~/src/gufo-f16-vision172` on purpleraider, branch `yrsa/f16-172-vision-final` @ base `ac80679384066534e8f5b13881eddf94d0321031` (Ugla main, through F16-171 integrated). Worktree clean before and after (`git status --porcelain` empty); F16-172 changes no engine code — pure measurement slice.
+- Build (prior crew, keeper-verified): configure_exit=0, build_exit=0, BUILD_DONE; binary `build-gpu/gufo` sha256 `ffbc1d5815cab40aade5dca566d2b74a08dbe22ac1f55f349df997714bbbbcdb` (`~/src/gufo-f16-bench/vision172/state.txt`).
+- This finisher's steps: resident-pid references in `run_probe.sh` / `run_battery.sh` updated 3453405 → 3207193 (the F16-045R redeploy replaced the supervisor at 22:02:56 EST; pid check is bookkeeping only), then probe and battery run under the GPU flock, one heavy job at a time.
+
+## Vision probe (side instance :18776, flock held 22:14–22:16 EST)
+Profile = resident production vision profile: 26B-A4B Q8_0 + mmproj BF16 + MTP, KV f16, `--cache-ram-bytes off`, greedy temp 0 / seed 42, ctx 16384. One warmup rep + 2 measured reps per image (probe.py runs 3 reps, reps 1–2 graded). Evidence: `~/src/gufo-f16-bench/vision172/probe_results.txt`, `probe_state.txt`, per-rep `.txt`/`.txt.json`, `serve_vision.log`.
+
+| Case | Prompt tokens | Expected (F16-097 baseline) | Got (all 3 reps identical) | Verdict |
+|---|---|---|---|---|
+| red.png (sha256 5503ff8f…) | 282 ✓ | sha256 `5285cbaaf57dd769e5c3a4986f25616f335ff241ed3477c471fb73c4e235fd64` = content `OK: Red` | sha256 `ba19e9c3d5f49882ddaafed4f286a8a81491150426d321179270e27e74a89097` = content `Red` (3 bytes, 1 completion token, finish stop) | **FAIL** |
+| IMG_0884.JPG (sha256 7b443498…, re-verified live this run) | 280 ✓ | sha256 `4fef09144cf88377b0642dd249177105d55da8a487848fd859684b05fcdbd93b` | sha256 `4fef09144cf88377b0642dd249177105d55da8a487848fd859684b05fcdbd93b` (60 completion tokens) | **PASS** |
+
+**VISION_VERDICT: FAIL** (probe_results.txt, verbatim).
+
+## Investigation of the red divergence (exact, not fudged)
+- The divergence is at the **first generated token**: baseline `OK: Red` vs current `Red`. Prompt token counts are identical to baseline (282), so the tokenized prompt matches the F16-097 run; the image file is byte-identical (sha 5503ff8f…).
+- The current output is **fully deterministic**: all 3 reps (warmup + 2 measured) hash identically, and the MTP draft contributed nothing on this row (draft_tokens 9, draft_tokens_accepted 0 in the rep-1 response JSON) — the differing token comes from the target model's own autoregressive forward, not from speculative verification.
+- **Corroboration independent of this probe:** tonight's F16-045R redeploy verification (CAMPAIGN_STATE, 2026-12-10 ~21:28–22:10 EST) ran the vision door on the resident child serving this same main `ac806793` and recorded the answer as `"Red"` — the current tree's behaviour, reproduced through a different client path. The F16-097-era resident builds (aa84aa2e line) recorded `"OK: Red"`. So the flip entered somewhere in the 352 commits between the F16-097 "after" base `fe71fccb` and `ac806793`; the extension-line log in that range includes numerics-adjacent work (F16-108 verify GEMV batching, F16-109 verify under graph capture, F16-116 device-side logits/sampling readback, F16-138 determinism, F16-167 continuation matrix). This record does **not** name a culprit commit — no bisection was run; a first-token near-tie flip (`OK` vs `Red` are both plausible greedy continuations; `Red` is the more literal one-word answer the prompt requests) is the shape of the change, but that characterization is an observation, not a proven root cause.
+- One methodological delta vs F16-097 is noted for completeness: F16-097 drove the serve with the campaign's `ext-parity/client.py`; this probe posts raw OpenAI-shaped JSON (probe.py). Identical prompt-token counts argue the prompts tokenize the same, and the resident corroboration above used yet another path, so a client artefact is unlikely to explain the flip.
+
+## Battery (run_battery.sh, flock held 22:19–22:48 EST)
+- Neighbour build exit 0; neighbour ctest (`http_server|http_serve_hardening|openai_chat|metrics_golden`): **100% passed, 5/5**.
+- `ctest -L gemma4` (GUFO_KV_CACHE_TYPE=f16): **57 passed / 3 skipped / 5 failed of 65** (skipped: gemma4.vision_encoder, gemma4.vision_session, gemma4.decode_regression). Logs: `ctest_gemma4.log`, `ctest_neighbours.log`, `battery_state.txt` in the bench dir.
+- The five failures:
+  1. `gemma4.artifact` — **allowed** (F16-159 allowed set, F16-139-D1 family).
+  2. `gemma4.target` — **allowed** (same).
+  3. `gemma4.kv_q8_recheck` — **allowed** (same).
+  4. `gemma4.prefill_regression` — NOT in the allowed set. Fail line: `gemma_pp128: 1100.27 t/s is 0.9693x baseline 1135.09 (< 0.97)` — a 0.0007 hairline miss under the 0.97 gate on one leg. Classification: **not slice-caused** (this slice changes no code; the tree is integrated main). This test has a documented volatility record on pristine bases: F16-122 filed drift 0.9199–0.9442 on idle-machine clean reruns as CONTENTION_SUSPECT / harness remainder, and the F16-120–124 integration record names the same adjacent-pair rig defect.
+  5. `gemma4.memory_regression` — NOT in the allowed set. Fail line: `FAIL: resident supervisor not alive before/after`. Every memory leg **passes**: used memory −0.7889% (gate +2%), idle GTT byte-identical 11,323,768,832 → 11,323,768,832 B, serve GTT growth +0.0334%. Classification: **not a memory regression and not slice-caused** — the test's resident-liveness check still expects the pre-redeploy supervisor; the resident was replaced tonight by the F16-045R redeploy (pid 3453405 → 3207193 at 22:02:56 EST), and supervisor 3207193 was verified alive before and after this battery (`battery_state.txt`: resident_before_ok / resident_after_ok). (Same test also failed in the integ167-171 full-suite battery on a different leg and passed solo rerun there — a known full-suite-fragile test.)
+- Solo reruns of the two extra failures were not run: by battery end (22:48 EST) the GPU flock had passed to another seat's parity run (release045 `run_parity.sh`, flock held from 22:49), and GPU discipline forbids a concurrent heavy job. Both failure lines are self-classifying from the logs quoted above; a keeper may still choose to solo-rerun them under the flock for completeness.
+
+## Resident safety
+Resident supervisor pid **3207193** (systemd gufo-resident.service, serving gufo-main-ac806793 on 127.0.0.1:18100) verified alive before and after both the probe and the battery; never touched. MemAvailable ~83.5 GiB at probe start, ~100 GiB at battery end. GPU flock free at this slice's close (subsequently taken by the other seat's parity run). Transient Ollama :11437 untouched.
+
+## Banking
+**None — the gate failed, so per the brief nothing was banked.** No commit on `yrsa/f16-172-vision-final`, no push, no ls-remote change (fork main remains `ac806793`). Evidence lives on purpleraider under `~/src/gufo-f16-bench/vision172/` (probe_results.txt, probe_state.txt, battery_state.txt, ctest logs, serve log, per-rep outputs, images/).
+
+## What remains for the keeper / Volmarr
+- F16-172's gate, as specified (byte-identical to the F16-097 record), **fails on the red case only**. The road forward is a decision, not a fix this slice can make: either (a) accept `Red` as the new fixed-set value and re-baseline the vision gate (the answer is semantically correct — arguably more compliant with "Answer in one word"), or (b) treat the first-token flip as a fidelity defect and bisect the fe71fccb..ac806793 range for the commit that moved it. Both are above a measurement slice's pay grade; the failure is filed here exactly as measured.
+
+## Addendum — deferred solo reruns (keeper crew, 2026-12-10 ~22:54–22:59 EST)
+
+Solo reruns of the battery's two non-allowed failures, run under the GPU flock on an otherwise idle machine, on the same vision172 tree/build (binary sha256 `ffbc1d58…`, main `ac806793`). Evidence: `~/src/gufo-f16-bench/vision172/solo_reruns/` (`solo_state.txt`, `prefill_solo.log`, `memory_solo_asis.log`, `memory_solo_rpid.log`, `memory_rpid/verdict.txt`). Resident supervisor pid 3207193 verified alive before and after; never touched.
+
+1. **`gemma4.prefill_regression` — classification: CONTENTION artifact, not real.** Solo ctest run (131.82 s) again exited failed, but the checker's own verdict is **CONTENTION_SUSPECT** (runner rc=2): `control drift 0.9690 outside [0.97, 1.03]` — the adjacent-pair pp512 control itself moved by the same ~0.97 magnitude as the in-suite pp128 miss (0.9693×), so per the F16-010 contention discipline and the F16-120–124 APU power-cap-transition diagnosis, the checker withholds the regression verdict. No leg is proven slower; the failure is the documented volatility pattern, not a slice-caused or tree-caused regression.
+2. **`gemma4.memory_regression` — classification: STALE artifact (stale resident pid), not a memory regression.** Solo ctest run as-is (87.93 s) failed with exactly the in-suite line: `FAIL: resident supervisor not alive before/after`. Root cause pinpointed, test NOT changed: `extensions/gemma4/tools/memory_churn.py:24` — `RPID = os.environ.get('RESIDENT_PID', '3453405')` defaults the liveness check to the pre-redeploy supervisor pid; `memory_churn.py:53`/`:108` record `resident_before`/`resident_after` against that pid, and `extensions/gemma4/tools/memory_regression.py:54–55` turns either false into the fail line. (Bookkeeping-only `ps -p 3453405` lines also remain in `run_memory_regression.sh:33` and `:44`, but they are `|| true` and do not gate.) Re-run of the identical test with only the environment override `RESIDENT_PID=3207193` (no code change): **VERDICT PASS, rc=0** — used memory −0.0736%, idle GTT byte-identical 782,024,704 → 782,024,704 B, serve GTT growth +0.0517%. Every memory leg passes; the only defect is the stale default pid in the test tooling, filed here for whichever slice next touches that file.
+
+Neither solo rerun changes F16-172's verdict: the slice remains **GATE FAIL, NOT BANKED** on the red vision case alone, exactly as recorded above.
