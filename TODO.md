@@ -11061,3 +11061,8 @@ master suite: 196 passed, 0 failed, 1 skipped, 197 total.
 - [x] AES500-210 top-k release gate: pinned CLI build/help, master 238/0/1
   (239 total), docs tests, drift and whitespace pass; remote and hosted CI
   checked after push.
+
+
+## 2026-12-26 — Z13 local inference research follow-up
+
+- [ ] P1 — [Transferable Q8 KV cache, rotary and gfx1151 regression contract](TASK_z13_transferable_quantized_kv_contract.md): inspect existing Q8 primitives, qualify dedicated packed cache owner and both attention paths, checked geometry, rotary epoch, mixed-backend capability evidence and independent microbatch/long-context oracle. No capability promotion until gate.
