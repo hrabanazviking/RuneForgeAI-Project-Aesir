@@ -142,3 +142,17 @@ Default branch `main` at [`c4833ca5c0bd`](https://github.com/hrabanazviking/Rune
 4. In aesir_engine/cli/cursor_draft.mojo erase_left/erase_right, add an inverse-movement property fixture for combining marks, regional indicator pairs and joined emoji across edits, checking no partial UTF-8 fragment is returned.
 5. In aesir_engine/cli/unicode_clusters.mojo, state the implemented cluster subset and coverage version instead of implying full Unicode segmentation; use a table of supported and intentionally unsupported complex clusters as regression documentation.
 6. In aesir_engine/cli/chat_recovery.mojo decide_chat_turn_recovery, add explicit table-driven tests for disagreement between turn_closed and still-generating observations, checking the precedence is intentionally documented rather than dependent on branch order.
+
+## 2026-12-28
+
+Default branch `main` at [`9cd0179497f3`](https://github.com/hrabanazviking/RuneForgeAI-Project-Aesir/tree/9cd0179497f382f70b512702717c788a5af08cf7); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Read-only static source/proposal review at pinned head; cumulative SAGA_IDEAS.md checked; no execution.
+
+1. In scripts/offline.py _validate_manifest_shape, reject Boolean schema value (true compares equal to integer one); feed structurally otherwise valid toy manifests for True and 1.
+2. In scripts/offline.py _validate_manifest_shape, validate path field is a string before adding to observed_paths, translating unhashable list/dict paths into PreparationError; no system launch needed for the fixture.
+3. In scripts/offline.py _validate_manifest_shape, constrain accelerator target suffix to ASCII decimal digits; a synthetic target ending in non-ASCII digit glyph must fail instead of being passed to the launch command.
+4. In scripts/offline.py check, perform manifest file-record shape checks before optional rebuild to avoid unnecessary build work when record metadata is malformed; stub _run and configure invalid record digest type, assert no rebuild until shape valid.
+5. In scripts/conversations.py command_rename, treat normalized no-op rename as explicit no-change or documented error separate from collision with a distinct entry; synthetic metadata for same entry and second distinct entry demonstrates both outcomes.
+
+Limitations: No tests run, no edits. Limited to inspected files and no padding to ten.
