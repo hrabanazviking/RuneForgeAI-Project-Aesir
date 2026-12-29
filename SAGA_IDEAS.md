@@ -156,3 +156,21 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Read-only sta
 5. In scripts/conversations.py command_rename, treat normalized no-op rename as explicit no-change or documented error separate from collision with a distinct entry; synthetic metadata for same entry and second distinct entry demonstrates both outcomes.
 
 Limitations: No tests run, no edits. Limited to inspected files and no padding to ten.
+
+## 2026-12-29
+
+Default branch `main` at [`a6c29741d79d`](https://github.com/hrabanazviking/RuneForgeAI-Project-Aesir/tree/a6c29741d79d06bfc2e4a182f4f901e0fa9e2adb); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: aesir_engine/core/checked_span.mojo and fair_scheduler.mojo; cumulative ledger.
+
+1. In aesir_engine/core/checked_span.mojo CheckedSpan, restrict unchecked construction or distinguish it from admitted spans, so inconsistent start/end/length cannot masquerade as validated; add a pure arithmetic fixture.
+2. In checked_span.mojo checked_span, test maximum representable capacity with a valid zero-length terminal span and one-unit overrun; confirm subtraction-first checking avoids overflow.
+3. In fair_scheduler.mojo FairScheduler initialization, expose effective weights and any clamping as explicit diagnostics, rather than silently correcting nonpositive configuration; test invalid and valid values.
+4. In fair_scheduler.mojo serve_step, ensure empty queues reset wait streaks even on zero-budget steps, separating two backlogged epochs; test starvation streak interrupted by an empty queue under pressure.
+5. In fair_scheduler.mojo serve_step, expose when the million-round guard, rather than a drained queue or exhausted budget, terminates a step; use a reduced configurable guard in a synthetic arithmetic fixture.
+6. In fair_scheduler.mojo lag_cross, document and guard arithmetic overflow from cumulative served counts and weights; test boundary values without launching inference.
+7. In fair_scheduler.mojo jain_x1000, scale or use checked widened arithmetic for the squared normalized counts and define overflow diagnostic; compare a tiny equal-ratio case with large proportional counts.
+8. In fair_scheduler.mojo log_text and digest, replace repeated unbounded transcript rebuilding with a bounded trace plus streaming digest while preserving reproducibility; test digest equivalence on a short synthetic sequence.
+9. In fair_scheduler.mojo summary_line, report the population in which the continuously backlogged lag bound actually applies; test one queue draining and returning to avoid mislabeling lifetime metrics as proof.
+
+Limitations: Static proposal-only review; no tests run. Fewer than ten where additional distinct evidence was insufficient.
