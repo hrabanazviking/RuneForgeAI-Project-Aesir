@@ -174,3 +174,44 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: aesir_e
 9. In fair_scheduler.mojo summary_line, report the population in which the continuously backlogged lag bound actually applies; test one queue draining and returning to avoid mislabeling lifetime metrics as proof.
 
 Limitations: Static proposal-only review; no tests run. Fewer than ten where additional distinct evidence was insufficient.
+
+
+## 2026-12-30
+
+Default branch `main` at [`5347371082d7`](https://github.com/hrabanazviking/RuneForgeAI-Project-Aesir/tree/5347371082d796f6f9248ae62a7716565d757136); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Static pinned-source review of scripts/conversations.py; aesir_engine/core/checked_span.mojo; README and cumulative dated SAGA_IDEAS.md compared including December 29. No execution. Second sample: aesir_engine/cli/cursor_draft.mojo, aesir_engine/cli/unicode_clusters.mojo. Compared prior ledger for these symbols.
+
+1. **scripts/conversations.py command_rename** — Treat same normalized name as validated no-op, instead of reporting an already-existing conflict for itself.
+   - Payoff: Idempotent rename UI.
+   - Check: Rename exactly same name, then rename to another existing one.
+2. **scripts/conversations.py command_open** — Return snapshot digest and immutable receipt for compatibility checks at consumer import, not only a filesystem locator.
+   - Payoff: Consumer can verify content at time of use.
+   - Check: Fake modification between open receipt and import.
+3. **scripts/conversations.py command_export** — Escape or fence user/assistant text when it contains heading-like content; document rendering format separately from raw snapshot.
+   - Payoff: Avoid misleading export structure.
+   - Check: Toy message with heading and code fence.
+4. **scripts/conversations.py command_save** — On parent directory fsync error after rename, return an explicit uncertain publication state with reconciliation ID.
+   - Payoff: Distinguish persistence uncertainty from clean refusal.
+   - Check: Mock fsync failure after successful rename and re-list.
+5. **scripts/conversations.py Library.entries** — Add summary-only pagination API with clearly separated integrity scan mode, after preserving validation guarantees.
+   - Payoff: Avoid requiring every snapshot parse for all read views.
+   - Check: Instrument reads on synthetic multi-entry collection.
+6. **aesir_engine/cli/cursor_draft.mojo CursorDraft.insert** — Provide documented no-op for empty insertion with stable cursor and no reallocation if possible.
+   - Payoff: Avoid needless copying on empty editor action.
+   - Check: Empty insertion between two multibyte characters.
+7. **aesir_engine/cli/unicode_clusters.mojo _scalar_value** — Make permitted offset domain explicit and include deterministic out-of-range result or checked caller assertion.
+   - Payoff: Protect helper reuse from invalid offset assumptions.
+   - Check: Probe boundaries on a synthetic one-scalar string.
+8. **aesir_engine/cli/unicode_clusters.mojo _trailing_mark** — Separate documented subset of Unicode mark support from full grapheme cluster claim with golden tests for omitted Indic signs.
+   - Payoff: Honest text editing behavior and future extension target.
+   - Check: Compare combining Latin and a representative Indic sequence.
+9. **aesir_engine/cli/cursor_draft.mojo CursorDraft.insert** — Maintain cached newline count updated on insert/erase, if benchmark supports it, instead of rescanning entire buffer each time.
+   - Payoff: Reduce repeated editor cost with bounded buffer.
+   - Check: Random edit trace preserves count versus full scan.
+10. **aesir_engine/cli/cursor_draft.mojo CursorDraft move_home/move_end** — Document whole-draft rather than per-line semantics and offer separate line-boundary methods without changing existing behavior.
+   - Payoff: Make multiline editing unsurprising.
+   - Check: Three-line fixture with cursor midpoint.
+
+Coverage note: Ten qualifying proposals; bounded sample, no execution.
+
