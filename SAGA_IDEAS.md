@@ -215,3 +215,31 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Static pinned
 
 Coverage note: Ten qualifying proposals; bounded sample, no execution.
 
+
+
+## 2026-12-31
+
+Default branch `main` at [`38104c10f6db`](https://github.com/hrabanazviking/RuneForgeAI-Project-Aesir/tree/38104c10f6db0a59c93ca7b6e98b02bfb2b0b916); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **aesir_engine/thread_par.c aesir_chunk_bounds** — Add pure CPU fixture for uneven partitions including want greater than n
+   - Payoff: Checks exact coverage and zero-length behavior
+   - Check: Enumerate short n/want combinations
+2. **aesir_engine/thread_par.c pool generation** — Define counter rollover handling for long-lived workers before generation change can alias
+   - Payoff: Makes dispatch state robust over long uptime
+   - Check: Fixture reduced-width generation counter
+3. **aesir_engine/thread_par.c aesir_par_config_refresh** — Expose effective cached configuration in a read-only diagnostic receipt
+   - Payoff: Distinguishes requested and actual thread configuration
+   - Check: Fixture environment values before and after explicit refresh
+4. **aesir_engine/zero_copy_shim.c zc_registry_reserve** — Check capacity expansion arithmetic before reallocating registry arrays
+   - Payoff: Keeps reserve failure a defined outcome
+   - Check: Stub maximum representable cap
+5. **aesir_engine/zero_copy_shim.c aesir_zc_hip_alloc_managed** — Record runtime-confirmed allocation size separate from requested bytes in diagnostic metadata where available
+   - Payoff: Supports accurate allocation receipts
+   - Check: Fake HIP allocation query unsupported vs reported
+6. **aesir_engine/core/checked_span.mojo checked_span** — Add metamorphic pure tests translating a valid span and capacity by equal offset
+   - Payoff: Verifies invariant of remaining capacity independent of coordinates
+   - Check: Small nonnegative translations and exact terminal interval
+
+Coverage note: 6 qualifying public proposals; bounded sample, no code changes or tests executed.
