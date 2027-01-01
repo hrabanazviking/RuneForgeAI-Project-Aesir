@@ -243,3 +243,43 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinne
    - Check: Small nonnegative translations and exact terminal interval
 
 Coverage note: 6 qualifying public proposals; bounded sample, no code changes or tests executed.
+
+
+## 2027-01-01
+
+Default branch `main` at [`82b276950943`](https://github.com/hrabanazviking/RuneForgeAI-Project-Aesir/tree/82b27695094346e5e21ad57b10cc890372ce16aa); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **aesir_engine/core/checked_span.mojo CheckedSpan** — Invariant-preserving constructor: Separate internally constructed validated span from publicly mutable values using read-only accessors where supported.
+   - Payoff: Makes checked type accurately convey invariant.
+   - Check: Attempt inconsistent tuple creation; validate allowed empty end span..
+2. **aesir_engine/core/checked_span.mojo checked_span** — Error category fixture: Add tests for negative capacity/start/length and start beyond capacity distinguishing error categories.
+   - Payoff: Improves caller diagnostics.
+   - Check: Pure integer boundary data, no allocation..
+3. **aesir_engine/core/checked_span.mojo checked_span** — Partition composition property: Prove that adjacent validated partitions cover original length, with empty interior partition allowed.
+   - Payoff: Validates span calculus for buffer splitting.
+   - Check: Synthetic lengths 0, 1 and max representable bounded cases..
+4. **aesir_engine/cli/cursor_draft.mojo erase_left** — Navigation-deletion symmetry: Test deletion result against the byte interval traversed by move_left on the same draft.
+   - Payoff: Keeps editor operations aligned.
+   - Check: ASCII, combining marks and regional indicator fixtures..
+5. **aesir_engine/cli/cursor_draft.mojo erase_right** — Rejected-input state invariant: Test end-of-draft erase and over-limit insert preserve both exact bytes and cursor.
+   - Payoff: Protects editing state after normal refusal.
+   - Check: Cursor at last boundary and oversized pasted text..
+6. **aesir_engine/cli/cursor_draft.mojo move_left/move_right** — Roundtrip cursor boundary table: Build fixture of all supported cluster boundaries and compare left/right traversal against reversed forward steps.
+   - Payoff: Detects asymmetry without claiming full Unicode grapheme support.
+   - Check: Mixed ASCII, composed character, newline and emoji fixture..
+7. **aesir_engine/cli/unicode_clusters.mojo _hard_break** — Control-boundary matrix: Test supported C0 and DEL control boundaries combined with trailing marks independently of editor.
+   - Payoff: Prevents joining across control characters.
+   - Check: Golden boundaries for tab, newline, DEL and accent..
+8. **aesir_engine/cli/unicode_clusters.mojo _ri_count_before** — Regional-indicator run matrix: Parameterize odd/even lengths and an intervening nonindicator.
+   - Payoff: Validates code's explicit pairing assumptions.
+   - Check: Toy one- to five-indicator sequences..
+9. **aesir_engine/cli/unicode_clusters.mojo _joined_emoji_end** — Incomplete joiner handling fixture: Specify expected final cursor boundary for a valid emoji followed by lone joiner, and a joined emoji with trailing marks.
+   - Payoff: Clarifies partial editing semantics.
+   - Check: Synthetic boundary table with incomplete and complete sequences..
+10. **aesir_engine/cli/unicode_clusters.mojo _scalar_end/_scalar_start** — Scalar boundary golden vector: Generate a compact UTF-8 fixture with all four scalar byte widths; verify end and start functions are inverse on valid boundaries.
+   - Payoff: Verifies low-level cursor arithmetic.
+   - Check: Use a string containing ASCII, Greek, CJK and non-BMP scalar..
+
+Coverage note: 10 qualifying public proposals; bounded sample, no code changes or tests executed.
