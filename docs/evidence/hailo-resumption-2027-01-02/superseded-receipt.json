@@ -1,0 +1,13 @@
+{
+  "status": "UNQUALIFIED;superseded by independent integrated implementation",
+  "original_parent": "be9db5d675c4671a49514bca41e432a6efedec9e",
+  "main_observed": "763c7e6237ae99122a6c82c2c32466439ee24e0f",
+  "pending_files": 11,
+  "physical_calls_this_experiment": 0,
+  "known_failures": [
+    "superseded test15 address-lifetime census;corrected eight-pair test passes",
+    "legacy typed deadline/recovery full-output mismatch",
+    "two specialized audit scripts used wrong paired trace suffix"
+  ],
+  "no_publication_as_verified": true
+}

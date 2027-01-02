@@ -1,0 +1,13 @@
+{
+  "hailbru/soc_group_layout.mojo": "dfe036f6a2ca622353bc15f31784b3d786e8f7b7dda106a63b543d6946fa07c6",
+  "smidr/tools/group_device_aligned_mock.mojo": "a5611c7747f1cc3275b8dfa6264c131e2ace655c249da8f15daa7b385eada95a",
+  "tests/aligned_group_device_faults.c": "b0e630eaafd77a5ad741ee55cdac9e09cb9c7a9dbdd141ad75ee4d553ef61781",
+  "tests/hailo_aligned_group_api.mojo": "c6851d48073c47f67c1f958e64d62db27fde56f7223d2f5a18b57719348efc4a",
+  "tests/hailo_aligned_group_device_api.mojo": "21d7a037a034f865b6b5c776fd05718e0059ad189088b15e29a073f628b919f8",
+  "tests/test_hailo_aligned_group_device.py": "4fc55d5e641f40339fb908bdd29750aef443bd2b41b786d842589c28d99a6f05",
+  "tests/test_hailo_aligned_group_storage.py": "ecbc907458182e51ead4ccf66200321e5709132854af3e0076de4a7741f95a73",
+  "hailbru/soc_group_device.mojo": "140d2ca2864a0af77f344ed2fd668425254bf1cc468f92d0e013910302670641",
+  "hailbru/soc_group_rpc.mojo": "cb7b38bc91e1f3ece50694a197c09e0344b85206f9e836a0c7fe39e703638899",
+  "hailbru/soc_session.mojo": "8c2b4ccf71dca79f2c8bb7365e3e3571563b0ef84f409d9162f18c7b60d2c589",
+  "hailbru/soc_storage.mojo": "41580266c28900649a77e05f191e235cc9f81a2010d609cd3e1fa90adf1d86db"
+}

@@ -1,0 +1,22 @@
+[
+  {
+    "repository": "hailo-ai/hailort",
+    "commit": "e7727f7482477e448f4c93b33dc62f9e5a30c3e7",
+    "path": "README.md",
+    "url": "https://github.com/hailo-ai/hailort/blob/e7727f7482477e448f4c93b33dc62f9e5a30c3e7/README.md",
+    "sha256": "bf2d5a62e9b9698b5f97739e16d582af8afa10986f5bb070f273d025c036599f",
+    "license_path": "hailort/LICENSE",
+    "license_sha256": "b7f9de8a9180e5e47f14a34c8291778bd543e144afbf21ddfd191e0b057da4d7",
+    "license_before_document": true
+  },
+  {
+    "repository": "hailo-ai/hailort",
+    "commit": "e7727f7482477e448f4c93b33dc62f9e5a30c3e7",
+    "path": "hailort/libhailort/include/hailo/vdevice.hpp",
+    "url": "https://github.com/hailo-ai/hailort/blob/e7727f7482477e448f4c93b33dc62f9e5a30c3e7/hailort/libhailort/include/hailo/vdevice.hpp",
+    "sha256": "78b709249516285ef16149b18236a81ca7649e1e8479ae42fc7b115e3dc5b4ea",
+    "license_path": "hailort/LICENSE",
+    "license_sha256": "b7f9de8a9180e5e47f14a34c8291778bd543e144afbf21ddfd191e0b057da4d7",
+    "license_before_document": true
+  }
+]

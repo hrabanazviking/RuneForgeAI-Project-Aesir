@@ -1,3 +1,14 @@
+> **2027-01-02 continuation reconciliation:** the obsolete local aligned
+> experiment is archived as unqualified;the integrated aligned implementation
+> and its consumed physical batches remain authoritative at their stated scope.
+> See `HAILO10H_RESUMPTION_2027-01-02.md`. Next original host-lifetime work is
+> `TASK_hailo10h_uncertain_host_release.md`:current baseline first,then one
+> durable release-attempt guard and revoked CPU access after failed munmap.
+> Contract publication is not implementation or acceptance. Broad ordinary
+> UNMODIFIED source-model support100% remains fixed;actual numerical encoding,
+> packing,placement,original program/results and remaining model coverage stay
+> open. No hardware batch is reopened by this continuation.
+
 # Mojo source-model execution progress
 
 The owner's fixed target is Aesir in Mojo running source models that fit the

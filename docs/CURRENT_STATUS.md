@@ -1,3 +1,13 @@
+## Hailo continuation reconciliation — 2027-01-02
+
+The outdated local parallel aligned-storage experiment is preserved as
+unqualified;current integrated work and historical physical receipts are
+retained. [Resumption record](HAILO10H_RESUMPTION_2027-01-02.md) identifies the
+remaining host-release lifetime defect and its new host-only contract. No new
+Hailo execution,driver change or source-model inference occurred. Broad ordinary
+UNMODIFIED source-model support100% remains the target;Mojo numerical device
+configuration and original program/result proof remain required work.
+
 ## Raspberry Pi / Hailo-10H source compiler — 2026-10-20
 
 The owner-fixed target is broad LLM support from ordinary source-model files,
