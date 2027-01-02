@@ -228,6 +228,9 @@ def build(target):
 
 
 def main():
+    # Detached callers can inherit SIG_IGN. Build cancellation needs KeyboardInterrupt.
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__, epilog="Pass app options after --. Relative app paths resolve from this checkout.")
     parser.add_argument("--build", action="store_true", help="compile locally without installing or downloading")
     parser.add_argument("--target", default=default_target(), help="accelerator compile target: sm_<n> for NVIDIA CUDA or gfx<n> for AMD ROCm (default: host-detected, gfx1151 on AMD hosts, sm_89 on NVIDIA hosts)")

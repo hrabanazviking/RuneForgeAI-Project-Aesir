@@ -140,7 +140,14 @@ class LaunchTests(unittest.TestCase):
     def test_interruption_preserves_build_and_reaps_compiler(self):
         self.run_cli("--build")
         old = self.binary.read_bytes(), self.manifest.read_bytes()
-        child = subprocess.Popen([sys.executable, str(self.root / "scripts/launch.py"), "--build"],
+        # A child that inherited SIG_IGN through exec must still cancel the build.
+        launcher = str(self.root / "scripts/launch.py")
+        ignore_then_exec = (
+            "import os, signal, sys; "
+            "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+        )
+        child = subprocess.Popen([sys.executable, "-c", ignore_then_exec, launcher, "--build"],
                                  env={**self.env, "SLOW_BUILD": "1"}, cwd=self.root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
